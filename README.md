@@ -1,0 +1,72 @@
+# si
+
+一个跑在终端里的极简 CLI agent：**只有两个工具（bash + bing.com 搜索），支持后台任务**，模型经 OpenAI 兼容网关接入（默认指向本机 [magpie](https://github.com/) 网关）。
+
+纯 Python 标准库实现（≥ 3.10），零第三方依赖，单文件约 700 行。
+
+## 特性
+
+- **真实环境执行**：命令跑在你的真实 `$SHELL` 里，继承完整环境变量；同一会话内 `cd` 等工作目录状态跨命令持续生效，不做任何沙箱隔离
+- **后台任务**：长命令（编译/下载/训练）放后台运行，日志落在 `~/.local/share/si/tasks/`，随时查看进度、停止任务
+- **模型列表 / 切换**：一键列出网关全部模型（上下文长度、reasoning 标记），切换并持久保存
+- **Bing 搜索**：agent 工具 + 人类直连命令，RSS 优先、HTML 回退
+- **流式输出 + spinner**：终端实时打字机效果，等待模型时行内旋转指示
+- **健壮性**：流式失败只在零增量时回退非流式；兼容增量/全量两种 tool_call 参数推送；超时杀整个进程组；上下文自动裁剪（工具结果只留头尾、超预算替换占位符）；会话自动保存
+
+## 安装
+
+```bash
+git clone https://github.com/ArchiveKey/si-agent.git
+cd si-agent
+sudo ln -sf "$PWD/si" /usr/local/bin/si   # 或 ln -sf "$PWD/si" ~/.local/bin/si
+```
+
+## 使用
+
+```bash
+si                     # 交互模式（REPL）
+si "查看内核版本"       # 单次执行
+si -c                  # 恢复上次会话
+si -m auto/glm-5.3-flash   # 指定模型
+si --models            # 列出网关可用模型
+si --jobs              # 后台任务列表
+si --logs <id>         # 查看后台任务日志
+si --kill <id>         # 停止后台任务
+```
+
+### REPL 内命令
+
+| 命令 | 说明 |
+|---|---|
+| `/models [关键词]` | 列出可用模型 |
+| `/model <id>` | 切换模型（持久保存） |
+| `/search <关键词>` | 直接 Bing 搜索（不走模型） |
+| `/jobs` `/logs <id> [n]` `/kill <id>` | 管理后台任务 |
+| `/clear` `/resume` `/exit` | 会话管理 |
+
+## 配置
+
+配置文件 `~/.config/si/config.json`（环境变量 `SI_BASE_URL` / `SI_MODEL` / `SI_API_KEY` 优先）：
+
+```json
+{
+  "base_url": "http://127.0.0.1:3425/v1",
+  "model": "group/deepseek-flash-rotate",
+  "api_key": "",
+  "max_tokens": 8192
+}
+```
+
+任何 OpenAI 兼容网关（vLLM、Ollama 的 OpenAI 端点、OneAPI、magpie 等）都可以接入，只需改 `base_url` 和 `model`。
+
+## 数据目录
+
+| 路径 | 内容 |
+|---|---|
+| `~/.config/si/config.json` | 配置 |
+| `~/.local/share/si/tasks/` | 后台任务日志与注册表 |
+| `~/.local/share/si/sessions/` | 会话存档（`current.json` 为可恢复会话） |
+
+## License
+
+MIT

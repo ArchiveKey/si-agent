@@ -1,0 +1,844 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""si — 终端 agent：工具只有 bash 和 bing.com 搜索，支持后台任务。
+模型经本机 magpie 网关（OpenAI 兼容）接入。"""
+import argparse, json, os, re, shlex, shutil, signal, subprocess, sys, threading, time, unicodedata
+import urllib.request, urllib.parse
+import xml.etree.ElementTree as ET
+from datetime import datetime
+from pathlib import Path
+
+CONF_DIR = Path.home() / ".config/si"
+CONF_FILE = CONF_DIR / "config.json"
+DATA_DIR = Path.home() / ".local/share/si"
+TASKS_DIR = DATA_DIR / "tasks"
+SESSIONS_DIR = DATA_DIR / "sessions"
+
+DEFAULTS = {"base_url": "http://127.0.0.1:3425/v1",
+            "model": "group/deepseek-flash-rotate",
+            "api_key": "", "max_tokens": 8192,
+            "show_thinking": True}
+
+def load_cfg():
+    cfg = dict(DEFAULTS)
+    try:
+        cfg.update({k: v for k, v in json.loads(CONF_FILE.read_text()).items() if k in DEFAULTS})
+    except Exception:
+        pass
+    for k, env in (("base_url", "SI_BASE_URL"), ("model", "SI_MODEL"), ("api_key", "SI_API_KEY")):
+        if os.environ.get(env):
+            cfg[k] = os.environ[env]
+    return cfg
+
+def save_cfg(cfg):
+    CONF_DIR.mkdir(parents=True, exist_ok=True)
+    CONF_FILE.write_text(json.dumps({k: cfg[k] for k in DEFAULTS}, ensure_ascii=False, indent=2))
+
+# ---------- 终端显示 ----------
+def tc(code, s):
+    return f"\033[{code}m{s}\033[0m"
+
+def prompt_s(s):
+    return f"\001\033[36m\002{s}\001\033[0m\002"  # readline 安全的彩色提示符
+
+DIM, CYAN, GREEN, YELLOW, RED, MAG = "2", "36", "32", "33", "31", "35"
+
+# ---------- 界面辅助 ----------
+def _wlen(s):
+    """可见宽度：忽略 ANSI 码，中文等宽字符按 2 列。"""
+    s = re.sub(r"\033\[[0-9;]*m", "", s)
+    return sum(2 if unicodedata.east_asian_width(c) in "WF" else 1 for c in s)
+
+def _pad(s, w):
+    return s + " " * max(0, w - _wlen(s))
+
+def box(lines, color=DIM):
+    w = max(_wlen(l) for l in lines) + 2
+    out = [tc(color, "╭" + "─" * w + "╮")]
+    for l in lines:
+        out.append(tc(color, "│") + " " + _pad(l, w - 1) + tc(color, "│"))
+    out.append(tc(color, "╰" + "─" * w + "╯"))
+    return "\n".join(out)
+
+def banner(cfg):
+    print(box(["⚡ si · 工具: bash + bing_search · 支持后台任务",
+               f"模型 {cfg['model']}",
+               f"网关 {cfg['base_url']}",
+               "/help 查看命令 · Ctrl+D 退出"], CYAN))
+
+class Spinner:
+    """等待模型输出时的行内旋转指示器。"""
+    FRAMES = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+    def __init__(self, label="思考中"):
+        self.label = label
+        self._stop = threading.Event()
+        self._t = threading.Thread(target=self._run, daemon=True)
+    def _run(self):
+        i = 0
+        while not self._stop.wait(0.08):
+            sys.stdout.write(f"\r\033[2m{self.FRAMES[i % 10]} {self.label}…\033[0m\033[K")
+            sys.stdout.flush()
+            i += 1
+        sys.stdout.write("\r\033[K")
+        sys.stdout.flush()
+    def start(self):
+        self._t.start()
+    def stop(self):
+        if not self._stop.is_set():
+            self._stop.set()
+            self._t.join(timeout=0.6)
+
+# ---------- magpie 网关 ----------
+def _headers(cfg):
+    h = {"Content-Type": "application/json", "User-Agent": "si-agent/1.0"}
+    if cfg.get("api_key"):
+        h["Authorization"] = "Bearer " + cfg["api_key"]
+    return h
+
+def list_models(cfg):
+    url = cfg["base_url"].rstrip("/") + "/models"
+    req = urllib.request.Request(url, headers=_headers(cfg))
+    with urllib.request.urlopen(req, timeout=20) as r:
+        return json.loads(r.read().decode())["data"]
+
+def chat(cfg, messages, on_text=None, on_reasoning=None):
+    body = {"model": cfg["model"], "messages": messages, "stream": True,
+            "max_tokens": cfg["max_tokens"], "tools": TOOLS, "tool_choice": "auto"}
+    url = cfg["base_url"].rstrip("/") + "/chat/completions"
+    req = urllib.request.Request(url, data=json.dumps(body, ensure_ascii=False).encode(),
+                                 headers=_headers(cfg))
+    recv = {"n": 0}  # 流式阶段已收到的增量数
+
+    def _on_text(d):
+        recv["n"] += 1
+        if on_text:
+            on_text(d)
+
+    try:
+        with urllib.request.urlopen(req, timeout=600) as resp:
+            return _read_stream(resp, _on_text, recv, on_reasoning)
+    except KeyboardInterrupt:
+        raise
+    except Exception:
+        # 只有流式阶段一个增量都没收到时才回退非流式；
+        # 否则已输出的文本会重复显示、请求也会重复计费
+        if recv["n"] == 0:
+            return _chat_nostream(cfg, messages)
+        raise
+
+def _valid_json(s):
+    try:
+        json.loads(s)
+        return True
+    except Exception:
+        return False
+
+def _accum_args(prev, frag):
+    """合并 tool_call 参数片段，兼容两类网关：逐段增量 与 每个 chunk 推全量。"""
+    if not prev:
+        return frag
+    if frag == prev:  # 全量重发（内容相同）
+        return frag
+    if frag.startswith(prev) and _valid_json(frag) and not _valid_json(prev):
+        return frag  # 全量重发且已完整
+    return prev + frag
+
+def _read_stream(resp, on_text, recv=None, on_reasoning=None):
+    text, reasoning, tcs = [], [], {}
+    for raw in resp:
+        line = raw.decode("utf-8", "replace").strip()
+        if not line.startswith("data:"):
+            continue
+        payload = line[5:].strip()
+        if payload == "[DONE]":
+            break
+        try:
+            chunk = json.loads(payload)
+        except ValueError:
+            continue
+        for ch in chunk.get("choices") or []:
+            d = ch.get("delta") or {}
+            rc = d.get("reasoning_content") or d.get("reasoning")
+            if rc:
+                reasoning.append(rc)
+                if recv is not None:
+                    recv["n"] += 1
+                if on_reasoning:
+                    on_reasoning(rc)
+            c = d.get("content")
+            if c:
+                text.append(c)
+                if recv is not None:
+                    recv["n"] += 1
+                if on_text:
+                    on_text(c)
+            for t in d.get("tool_calls") or []:
+                if recv is not None:
+                    recv["n"] += 1
+                i = t.get("index", 0)
+                slot = tcs.setdefault(i, {"id": "", "type": "function",
+                                          "function": {"name": "", "arguments": ""}})
+                if t.get("id"):
+                    slot["id"] = t["id"]
+                fn = t.get("function") or {}
+                if fn.get("name"):
+                    slot["function"]["name"] = fn["name"]
+                frag = fn.get("arguments") or ""
+                if frag:
+                    slot["function"]["arguments"] = _accum_args(
+                        slot["function"]["arguments"], frag)
+    calls = [tcs[i] for i in sorted(tcs)] if tcs else None
+    return ("".join(text) or None), ("".join(reasoning) or None), calls
+
+def _chat_nostream(cfg, messages):
+    body = {"model": cfg["model"], "messages": messages, "max_tokens": cfg["max_tokens"],
+            "tools": TOOLS, "tool_choice": "auto"}
+    url = cfg["base_url"].rstrip("/") + "/chat/completions"
+    req = urllib.request.Request(url, data=json.dumps(body, ensure_ascii=False).encode(),
+                                 headers=_headers(cfg))
+    with urllib.request.urlopen(req, timeout=600) as resp:
+        obj = json.loads(resp.read().decode())
+    m = obj["choices"][0]["message"]
+    return m.get("content"), m.get("reasoning_content"), m.get("tool_calls")
+
+# ---------- 工具 1: bing_search ----------
+UA = "Mozilla/5.0 (X11; Linux x86_64; rv:132.0) Gecko/20100101 Firefox/132.0"
+
+def _strip(s):
+    s = re.sub(r"<[^>]+>", "", s or "")
+    return re.sub(r"\s+", " ", s).strip()
+
+def bing_search(query, count=8):
+    count = max(1, min(int(count), 20))
+    q = urllib.parse.quote(query)
+    errs = []
+    for base in ("https://www.bing.com", "https://cn.bing.com"):
+        url = f"{base}/search?q={q}&format=rss&count={count}&setmkt=zh-CN"
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": UA})
+            with urllib.request.urlopen(req, timeout=20) as r:
+                root = ET.fromstring(r.read())
+            items = root.findall(".//item")
+            if items:
+                return [{"title": _strip(i.findtext("title")),
+                         "url": (i.findtext("link") or "").strip(),
+                         "snippet": _strip(i.findtext("description"))} for i in items[:count]]
+            errs.append(f"{base}: RSS 无结果")
+        except Exception as e:
+            errs.append(f"{base}: {type(e).__name__} {e}")
+    try:  # 回退：抓 HTML 解析
+        url = f"https://cn.bing.com/search?q={q}&count={count}&setmkt=zh-CN"
+        req = urllib.request.Request(url, headers={"User-Agent": UA,
+                                                   "Accept-Language": "zh-CN,zh;q=0.9"})
+        html = urllib.request.urlopen(req, timeout=20).read().decode("utf-8", "replace")
+        out = []
+        for m in re.finditer(r'<li class="b_algo".*?<h2[^>]*><a[^>]+href="([^"]+)"[^>]*>(.*?)</a></h2>(.*?)</li>',
+                             html, re.S):
+            snip = ""
+            sm = re.search(r"<p[^>]*>(.*?)</p>", m.group(3), re.S)
+            if sm:
+                snip = _strip(sm.group(1))
+            out.append({"title": _strip(m.group(2)), "url": m.group(1), "snippet": snip})
+            if len(out) >= count:
+                break
+        if out:
+            return out
+        errs.append("HTML: 未解析到结果")
+    except Exception as e:
+        errs.append(f"HTML: {type(e).__name__} {e}")
+    return [{"error": "; ".join(errs)}]
+
+# ---------- 工具 2: bash（含后台任务） ----------
+def _trunc(s, limit=12000):
+    if len(s) <= limit:
+        return s
+    return s[: limit // 2] + f"\n…[输出过长，中间省略 {len(s) - limit} 字符]…\n" + s[-limit // 2:]
+
+def _headtail(s, limit=4000):
+    """进历史的工具结果只留头尾各 2k，防止大输出撑爆上下文。"""
+    s = str(s)
+    if len(s) <= limit:
+        return s
+    half = limit // 2
+    return s[:half] + f"\n…[中间省略 {len(s) - limit} 字符]…\n" + s[-half:]
+
+# 上下文预算（字符数，粗略 ≈ 预算/4 个 token）
+CTX_BUDGET = 120000
+
+def _prune(messages):
+    """超出上下文预算时，把较早的工具结果替换为占位符（保留最近 4 条）。"""
+    def size():
+        return sum(len(str(m.get("content") or "")) for m in messages)
+    if size() <= CTX_BUDGET:
+        return
+    tool_idx = [i for i, m in enumerate(messages) if m.get("role") == "tool"]
+    keep = set(tool_idx[-4:])
+    for i in tool_idx:
+        if size() <= CTX_BUDGET:
+            break
+        if i in keep:
+            continue
+        messages[i]["content"] = "(早期工具输出已裁剪以节省上下文)"
+
+# ---------- 会话级真实 shell 环境 ----------
+# 命令跑在用户真实 shell（$SHELL）与完整环境变量里，不做任何沙箱隔离；
+# cd 等工作目录状态在同一 si 会话内跨命令持续生效。
+SESSION_CWD = os.getcwd()
+
+def _user_shell():
+    s = os.environ.get("SHELL") or ""
+    return s if s.endswith(("bash", "zsh")) else "/bin/bash"
+
+def start_background(command, cwd=None):
+    cwd = cwd or SESSION_CWD
+    TASKS_DIR.mkdir(parents=True, exist_ok=True)
+    tid = time.strftime("%m%d-%H%M%S") + "-" + os.urandom(2).hex()
+    log = TASKS_DIR / f"{tid}.log"
+    exitfile = TASKS_DIR / f"{tid}.exit"
+    wrapper = (f"cd {shlex.quote(cwd)} 2>/dev/null ; ( {command} ) ; code=$? ; "
+               f"echo $code > {exitfile}")
+    f = open(log, "w", buffering=1)
+    p = subprocess.Popen([_user_shell(), "-c", wrapper], stdout=f, stderr=subprocess.STDOUT,
+                         start_new_session=True, cwd=cwd)
+    f.close()
+    meta = {"id": tid, "pid": p.pid, "cmd": command, "log": str(log),
+            "exit_file": str(exitfile),
+            "started": datetime.now().isoformat(timespec="seconds")}
+    (TASKS_DIR / f"{tid}.json").write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+    return meta
+
+def task_status(meta):
+    if Path(meta["exit_file"]).exists():
+        try:
+            return ("完成", int(Path(meta["exit_file"]).read_text().strip()))
+        except Exception:
+            return ("完成", None)
+    if Path(f"/proc/{meta['pid']}").exists():
+        return ("运行中", None)
+    return ("已退出(异常终止)", None)
+
+def list_tasks():
+    TASKS_DIR.mkdir(parents=True, exist_ok=True)
+    rows = []
+    for jf in sorted(TASKS_DIR.glob("*.json")):
+        try:
+            meta = json.loads(jf.read_text())
+        except Exception:
+            continue
+        st, code = task_status(meta)
+        rows.append((meta, st, code))
+    return rows
+
+def find_task(tid):
+    for meta, st, code in list_tasks():
+        if meta["id"] == tid or meta["id"].startswith(tid):
+            return meta, st, code
+    return None, None, None
+
+def _run_shell(cmd, cwd, timeout):
+    """在用户真实 shell 中执行命令，跟踪并延续工作目录（真实环境，无隔离）。"""
+    shell = _user_shell()
+    full = (f"{cmd}\n"
+            "__si_rc=$?\n"
+            "printf '\\n__SI_CWD__%s' \"$PWD\"\n"
+            "exit $__si_rc")
+    p = subprocess.Popen([shell, "-c", full], stdout=subprocess.PIPE,
+                         stderr=subprocess.PIPE, text=True,
+                         start_new_session=True, cwd=cwd)
+    timed_out = False
+    try:
+        out, err = p.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        try:  # 杀掉整个进程组，避免 make/npm 等孙进程残留
+            os.killpg(p.pid, signal.SIGKILL)
+        except Exception:
+            p.kill()
+        out, err = p.communicate()
+    out, err = out or "", err or ""
+    global SESSION_CWD
+    note = ""
+    idx = out.rfind("__SI_CWD__")
+    if idx != -1:
+        tail = out[idx + len("__SI_CWD__"):].strip()
+        new_cwd = tail.splitlines()[0].strip() if tail else ""
+        out = out[:idx].rstrip("\n")
+        if new_cwd and os.path.isdir(new_cwd):
+            if new_cwd != cwd:
+                note = f"\n[cwd 已切换 → {new_cwd}]"
+            SESSION_CWD = new_cwd
+    body = out.strip()
+    if err.strip():
+        body += (("\n[stderr]\n" + err.strip()) if body else err.strip())
+    if timed_out:
+        return (f"[超时 {timeout}s，已终止整个进程组]\n" + _trunc(body) +
+                "\n提示: 长任务请改用 run_in_background=true 放到后台")
+    return f"[exit {p.returncode}]{note}\n" + (_trunc(body) or "(无输出)")
+
+def bash_tool(command, timeout=120, run_in_background=False, cwd=None):
+    if run_in_background:
+        meta = start_background(command, cwd)
+        return (f"后台任务已启动（真实 shell: {_user_shell()}）:\n  id={meta['id']}  pid={meta['pid']}\n"
+                f"  日志={meta['log']}\n"
+                f"跟踪进度: 用 bash 读取日志文件；停止任务: bash 执行 kill -TERM -{meta['pid']}")
+    try:
+        return _run_shell(command, cwd or SESSION_CWD, timeout)
+    except subprocess.TimeoutExpired as e:
+        partial = e.stdout if isinstance(e.stdout, str) else (e.stdout or b"").decode(errors="replace")
+        return (f"[超时 {timeout}s 已终止]\n" + _trunc(partial or "") +
+                "\n提示: 长任务请改用 run_in_background=true 放到后台")
+
+TOOLS = [
+    {"type": "function", "function": {
+        "name": "bash",
+        "description": "在 bash 中执行一条 shell 命令并返回输出。适合读写文件、运行脚本、安装软件、curl 抓网页等一切本地操作。",
+        "parameters": {"type": "object", "properties": {
+            "command": {"type": "string", "description": "要执行的 bash 命令"},
+            "timeout": {"type": "integer", "description": "前台运行超时秒数，默认 120"},
+            "run_in_background": {"type": "boolean", "description": "true 时放到后台运行，立即返回任务 id 和日志路径"},
+            "cwd": {"type": "string", "description": "工作目录，默认当前目录"}},
+            "required": ["command"]}}},
+    {"type": "function", "function": {
+        "name": "bing_search",
+        "description": "使用 bing.com 搜索网页，返回标题、链接、摘要列表。需要实时信息、外部文档、报错原因时使用。",
+        "parameters": {"type": "object", "properties": {
+            "query": {"type": "string", "description": "搜索关键词"},
+            "count": {"type": "integer", "description": "结果条数，默认 8"}},
+            "required": ["query"]}}},
+]
+
+def dispatch(name, args):
+    if name == "bash":
+        return bash_tool(args.get("command", ""), timeout=int(args.get("timeout") or 120),
+                         run_in_background=bool(args.get("run_in_background")), cwd=args.get("cwd"))
+    if name == "bing_search":
+        return json.dumps(bing_search(args.get("query", ""), args.get("count") or 8),
+                          ensure_ascii=False, indent=1)
+    return f"未知工具: {name}"
+
+SYSTEM_PROMPT = """你是 si，一个直接运行在用户 Linux 终端里的 CLI agent（Arch Linux，工作目录即用户启动 si 的目录）。
+
+你只有两个工具：
+1. bash —— 执行任意 shell 命令（读写文件、跑脚本、装软件、curl 抓网页……）。
+2. bing_search —— 用 bing.com 搜索网页。需要实时信息、外部文档、不确定的事实时使用。
+
+执行环境（真实环境，无任何隔离/沙箱）：
+- 命令直接运行在用户的真实 shell（$SHELL，继承 si 启动时的完整环境变量），改动会真实作用于这台机器。
+- 同一会话内工作目录跨命令持续生效：第一条命令里 cd 之后，后续命令都在新目录执行；工具结果会用 [cwd 已切换 → …] 标注目录变化。
+- 前台命令默认 120 秒超时；编译、下载、训练等耗时任务必须设 run_in_background=true 放后台，之后隔一会儿用 bash 读取返回的日志文件跟踪进度。
+- 工具结果中的事实优先于你的记忆；拿不准就先 bing_search。
+- 破坏性命令（大范围 rm -rf、格式化磁盘等）先向用户确认再执行。
+- 用用户所用的语言回答（默认中文），简洁、直接、先给结论。"""
+
+# ---------- agent 循环 ----------
+MAX_ROUNDS = 30
+
+def run_agent(messages, cfg, cb):
+    try:
+        for _ in range(MAX_ROUNDS):
+            _prune(messages)
+            cb("round")
+            try:
+                text, reasoning, calls = chat(
+                    cfg, messages,
+                    on_text=lambda d: cb("delta", d),
+                    on_reasoning=lambda d: cb("think_delta", d))
+            except KeyboardInterrupt:
+                raise
+            except Exception as e:
+                print(tc(RED, f"  ✗ 请求失败: {type(e).__name__} {e}"))
+                return None
+            msg = {"role": "assistant", "content": text if text is not None else ""}
+            # reasoning_content 不回传历史：多数网关不需要，且会成倍撑大上下文
+            if calls:
+                msg["tool_calls"] = calls
+                messages.append(msg)
+                for c in calls:
+                    name = c["function"]["name"]
+                    raw = c["function"]["arguments"] or "{}"
+                    cb("tool_call", name, raw)
+                    try:
+                        result = dispatch(name, json.loads(raw))
+                    except Exception as e:
+                        result = f"参数或执行错误: {type(e).__name__} {e}"
+                    cb("tool_result", name, result)
+                    messages.append({"role": "tool",
+                                     "tool_call_id": c.get("id") or f"call_{time.time()}",
+                                     "content": _headtail(result, 4000)})
+                continue
+            messages.append(msg)
+            return text
+        print(tc(YELLOW, "已达最大工具轮次，停止本轮"))
+    except KeyboardInterrupt:
+        cb("interrupt")
+    finally:
+        cb("done")
+    return None
+
+THINK_LOG = {"last": ""}  # 上一轮完整思考过程（/think 查看）
+
+# ---------- 事件回调（终端显示） ----------
+def make_cb(on_delta, cfg):
+    state = {"sp": None}
+    think = {"buf": [], "lines": 0, "started": False, "col": 0}
+
+    def stop_sp():
+        sp = state["sp"]
+        if sp:
+            state["sp"] = None
+            sp.stop()
+
+    def _term():
+        try:
+            sz = shutil.get_terminal_size()
+            return (sz.columns or 80), (sz.lines or 24)
+        except Exception:
+            return 80, 24
+
+    def _emit_think(d):
+        """思考过程实时流式显示（灰色缩进），同时缓存全文。"""
+        think["buf"].append(d)
+        if not cfg.get("show_thinking", True):
+            return
+        cols, _ = _term()
+        if not think["started"]:
+            stop_sp()
+            think["started"] = True
+            think["lines"] = 1
+            think["col"] = 3
+            sys.stdout.write(tc(DIM, "  ◇ "))
+        for ch in d:
+            if ch == "\n":
+                sys.stdout.write("\n" + tc(DIM, "  │ "))
+                think["lines"] += 1
+                think["col"] = 3
+                continue
+            w = 2 if unicodedata.east_asian_width(ch) in "WF" else 1
+            if think["col"] + w > cols:
+                sys.stdout.write("\n" + tc(DIM, "  │ "))
+                think["lines"] += 1
+                think["col"] = 3
+            sys.stdout.write(tc(DIM, ch))
+            think["col"] += w
+        sys.stdout.flush()
+
+    def _collapse_think():
+        """思考显示完收起为一行摘要（Cline 风格）；全文存 THINK_LOG。"""
+        if think["buf"]:
+            full = "".join(think["buf"])
+            THINK_LOG["last"] = full
+            cols, rows = _term()
+            if not think["lines"]:
+                print(tc(DIM, f"  ◇ 思考过程 · {len(full)} 字 · /think 查看"))
+            elif think["lines"] <= rows - 2:
+                sys.stdout.write(f"\r\033[{think['lines'] - 1}A\033[J")
+                print(tc(DIM, f"  ◇ 思考过程 · {len(full)} 字 · /think 查看"))
+            else:  # 超出一屏的块不回卷，原样保留在屏幕上
+                print()
+        think["buf"] = []
+        think["lines"] = 0
+        think["started"] = False
+
+    def cb(kind, *a):
+        if kind == "round":
+            stop_sp()
+            _collapse_think()
+            sp = Spinner("思考中")
+            state["sp"] = sp
+            sp.start()
+        elif kind == "delta":
+            stop_sp()
+            _collapse_think()
+            on_delta(a[0])
+        elif kind == "think_delta":
+            _emit_think(a[0])
+        elif kind == "tool_call":
+            stop_sp()
+            _collapse_think()
+            name, raw = a
+            brief = raw
+            try:
+                j = json.loads(raw)
+                brief = j.get("command") or j.get("query") or raw
+            except Exception:
+                pass
+            print(tc(DIM, "  ┌─ ") + tc(MAG, f"⚙ {name}") +
+                  tc(DIM, "  " + str(brief).replace("\n", " ⇢ ")[:140]))
+        elif kind == "tool_result":
+            s = str(a[1])
+            m = re.match(r"\[exit (-?\d+)\]", s)
+            if m:
+                code = int(m.group(1))
+                c = GREEN if code == 0 else RED
+                print("  " + tc(DIM, "└─ ") + tc(c, f"{'✓' if code == 0 else '✗'} exit {code}"))
+            else:
+                print("  " + tc(DIM, "└─ ✓ 完成"))
+        elif kind == "interrupt":
+            stop_sp()
+            _collapse_think()
+            print(tc(YELLOW, "  ⚡ ^C 已中断本轮"))
+        elif kind == "done":
+            stop_sp()
+            _collapse_think()
+    return cb
+
+def do_turn(cfg, messages):
+    state = {"on": False}
+    def on_delta(d):
+        if not state["on"]:
+            sys.stdout.write(tc(CYAN, "si ❯ "))
+            state["on"] = True
+        sys.stdout.write(d)
+        sys.stdout.flush()
+    try:
+        out = run_agent(messages, cfg, make_cb(on_delta, cfg))
+    finally:
+        if state["on"]:
+            print()
+    return out
+
+# ---------- 命令 ----------
+def save_session(messages):
+    SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
+    (SESSIONS_DIR / "current.json").write_text(json.dumps(messages, ensure_ascii=False),
+                                               encoding="utf-8")
+
+def cmd_models(cfg, kw=""):
+    try:
+        models = list_models(cfg)
+    except Exception as e:
+        print(tc(RED, f"获取模型列表失败: {type(e).__name__} {e}"))
+        return
+    kw = kw.lower()
+    rows = []
+    for m in models:
+        mid = m.get("id", "")
+        if kw and kw not in mid.lower():
+            continue
+        ctx = m.get("context_length") or m.get("context_window")
+        bits = []
+        if ctx:
+            bits.append(f"{ctx // 1000}k")
+        if m.get("reasoning"):
+            bits.append("think")
+        rows.append((mid, m.get("display_name") or "", " · ".join(bits)))
+    w = max((_wlen(r[0]) for r in rows), default=0)
+    for mid, name, bits in rows:
+        mark = tc(GREEN, "●") if mid == cfg["model"] else tc(DIM, "○")
+        info = tc(DIM, name) + (tc(DIM, " · " + bits) if bits else "")
+        print(f"  {mark} {_pad(mid, w)}  {info}")
+    print(tc(DIM, f"共 {len(rows)}/{len(models)} 个 · ● 当前模型 · /model <id> 切换"))
+
+def cmd_search(q, count=8):
+    res = bing_search(q, count)
+    if res and res[0].get("error"):
+        print(tc(RED, res[0]["error"]))
+        return
+    for i, r in enumerate(res, 1):
+        print(f"  {tc(GREEN, f'{i:>2}')} {tc(CYAN, r['title'])}")
+        print(f"      {tc(DIM, r['url'])}")
+        if r["snippet"]:
+            print(f"      {r['snippet'][:110]}")
+
+def cmd_jobs():
+    rows = list_tasks()
+    if not rows:
+        print(tc(DIM, "没有后台任务"))
+        return
+    wid = max(_wlen(m["id"]) for m, _, _ in rows)
+    wst = max(_wlen(st) for _, st, _ in rows)
+    for meta, st, code in rows:
+        color = YELLOW if st == "运行中" else (DIM if st == "完成" else RED)
+        extra = f" exit={code}" if code is not None else ""
+        print(f"  {tc(color, _pad(st, wst))}  {tc(DIM, _pad(meta['id'], wid))}  "
+              f"pid={meta['pid']:<7} {meta['cmd'][:56]}{tc(DIM, extra)}")
+
+def cmd_logs(tid, n=40):
+    log = TASKS_DIR / f"{tid}.log"
+    if not log.exists():
+        print(tc(RED, f"日志不存在: {log}"))
+        return
+    lines = log.read_text(errors="replace").splitlines()
+    print("\n".join(lines[-n:]) or "(空)")
+
+def cmd_kill(tid):
+    meta, st, code = find_task(tid)
+    if not meta:
+        print(tc(RED, "找不到该任务"))
+        return
+    try:
+        os.kill(-meta["pid"], 15)
+        print(tc(GREEN, f"已向任务 {meta['id']} (进程组 {meta['pid']}) 发送 SIGTERM"))
+    except ProcessLookupError:
+        print(tc(DIM, "进程已不存在"))
+    except PermissionError:
+        print(tc(RED, "无权限停止该进程"))
+
+HELP_TEXT = """命令：
+  /help              本帮助
+  /models [关键词]   列出 magpie 网关可用模型（可按关键词过滤）
+  /model <id>        切换模型（写入 ~/.config/si/config.json 持久保存）
+  /search <关键词>   直接用 bing.com 搜索（不走模型）
+  /think [on|off]    查看上一轮思考过程 / 开关实时显示（显示完自动收起）
+  /jobs              后台任务列表
+  /logs <id> [n]     查看后台任务日志末尾 n 行（默认 40）
+  /kill <id>         停止后台任务
+  /clear             清空当前对话
+  /resume            恢复上次保存的会话
+  /exit              退出
+其余输入会发给模型；单次执行可运行： si '问题'"""
+
+def handle_slash(line, cfg, messages):
+    parts = line.split(maxsplit=1)
+    cmd = parts[0].lower()
+    rest = parts[1].strip() if len(parts) > 1 else ""
+    if cmd in ("/exit", "/quit", "/q"):
+        return "exit"
+    elif cmd == "/help":
+        print(box(HELP_TEXT.strip().splitlines()))
+    elif cmd == "/models":
+        cmd_models(cfg, rest)
+    elif cmd == "/model":
+        if rest:
+            cfg["model"] = rest
+            save_cfg(cfg)
+            print(tc(GREEN, f"模型已切换并保存: {rest}"))
+        else:
+            print(f"当前模型: {cfg['model']}（/model <id> 切换）")
+    elif cmd == "/search":
+        if not rest:
+            print("用法: /search <关键词>")
+        else:
+            cmd_search(rest)
+    elif cmd == "/think":
+        if rest.lower() in ("on", "off"):
+            cfg["show_thinking"] = (rest.lower() == "on")
+            save_cfg(cfg)
+            print(tc(GREEN, f"思考过程实时显示: {'开' if rest.lower() == 'on' else '关'}（显示完自动收起）"))
+        elif THINK_LOG["last"]:
+            txt = THINK_LOG["last"].strip()
+            if len(txt) > 8000:
+                txt = txt[:4000] + "\n…[中间省略]…\n" + txt[-4000:]
+            print(tc(DIM, txt))
+        else:
+            print(tc(DIM, "暂无思考记录 · /think on|off 开关实时显示"))
+    elif cmd == "/jobs":
+        cmd_jobs()
+    elif cmd == "/logs":
+        p = rest.split()
+        if not p:
+            print("用法: /logs <id> [行数]")
+        else:
+            cmd_logs(p[0], int(p[1]) if len(p) > 1 else 40)
+    elif cmd == "/kill":
+        if not rest:
+            print("用法: /kill <id>")
+        else:
+            cmd_kill(rest)
+    elif cmd == "/clear":
+        messages.clear()
+        messages.append({"role": "system", "content": SYSTEM_PROMPT})
+        print(tc(DIM, "已清空对话"))
+    elif cmd == "/resume":
+        try:
+            data = json.loads((SESSIONS_DIR / "current.json").read_text())
+            messages.clear()
+            messages.extend(data)
+            print(tc(DIM, f"已恢复上次会话（{sum(1 for m in data if m['role'] == 'user')} 轮）"))
+        except Exception:
+            print(tc(RED, "没有可恢复的会话"))
+    else:
+        print("未知命令，/help 查看帮助")
+    return None
+
+def system_msg():
+    return {"role": "system", "content": SYSTEM_PROMPT}
+
+# ---------- REPL ----------
+def repl(cfg, messages=None):
+    try:
+        import readline
+    except ImportError:
+        pass
+
+    def in_prompt():
+        # 非 TTY（管道）时不加 readline 颜色标记
+        return prompt_s("你 ❯ ") if sys.stdin.isatty() else "你 ❯ "
+    banner(cfg)
+    if messages is None:
+        messages = [system_msg()]
+    while True:
+        try:
+            line = input(in_prompt()).strip()
+        except EOFError:
+            print()
+            break
+        except KeyboardInterrupt:
+            print()
+            continue
+        if not line:
+            continue
+        if line.startswith("/"):
+            if handle_slash(line, cfg, messages) == "exit":
+                break
+            continue
+        messages.append({"role": "user", "content": line})
+        do_turn(cfg, messages)
+        save_session(messages)
+    turns = sum(1 for m in messages if m["role"] == "user")
+    save_session(messages)
+    print(tc(DIM, f"已保存 {turns} 轮对话 · si -c 可继续"))
+
+# ---------- 入口 ----------
+def main():
+    ap = argparse.ArgumentParser(prog="si",
+        description="si — 终端 agent（工具: bash + bing 搜索，支持后台任务，模型经 magpie 接入）")
+    ap.add_argument("prompt", nargs="?", help="单次执行模式；省略则进入交互模式")
+    ap.add_argument("-c", "--continue", dest="cont", action="store_true", help="恢复上次会话")
+    ap.add_argument("-m", "--model", help="指定模型 id（magpie 模型）")
+    ap.add_argument("--base-url", help="OpenAI 兼容网关地址（默认 magpie 127.0.0.1:3425/v1）")
+    ap.add_argument("--models", action="store_true", help="列出可用模型后退出")
+    ap.add_argument("--jobs", action="store_true", help="列出后台任务")
+    ap.add_argument("--logs", metavar="ID", help="查看后台任务日志")
+    ap.add_argument("--kill", metavar="ID", help="停止后台任务")
+    a = ap.parse_args()
+    cfg = load_cfg()
+    if a.model:
+        cfg["model"] = a.model
+    if a.base_url:
+        cfg["base_url"] = a.base_url
+    if a.models:
+        cmd_models(cfg)
+        return
+    if a.jobs:
+        cmd_jobs()
+        return
+    if a.logs:
+        cmd_logs(a.logs)
+        return
+    if a.kill:
+        cmd_kill(a.kill)
+        return
+    if a.cont:
+        try:
+            messages = json.loads((SESSIONS_DIR / "current.json").read_text())
+            print(tc(DIM, "已恢复上次会话"))
+        except Exception:
+            messages = [system_msg()]
+        repl(cfg, messages)
+        return
+    if a.prompt:
+        messages = [system_msg(), {"role": "user", "content": a.prompt}]
+        do_turn(cfg, messages)
+        # 单次模式不覆盖可恢复会话（current.json），单独存档
+        try:
+            SESSIONS_DIR.mkdir(parents=True, exist_ok=True)
+            fn = SESSIONS_DIR / f"oneshot-{time.strftime('%Y%m%d-%H%M%S')}.json"
+            fn.write_text(json.dumps(messages, ensure_ascii=False), encoding="utf-8")
+        except Exception:
+            pass
+        return
+    repl(cfg)
+
+if __name__ == "__main__":
+    main()
