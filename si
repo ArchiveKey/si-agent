@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """si — 终端 agent：工具只有 bash 和 bing.com 搜索，支持后台任务。
 模型经本机 magpie 网关（OpenAI 兼容）接入。"""
-import argparse, json, os, re, shlex, signal, subprocess, sys, threading, time, unicodedata
+import argparse, json, os, re, shlex, shutil, signal, subprocess, sys, threading, time, unicodedata
 import urllib.request, urllib.parse
 import xml.etree.ElementTree as ET
 from datetime import datetime
@@ -16,7 +16,8 @@ SESSIONS_DIR = DATA_DIR / "sessions"
 
 DEFAULTS = {"base_url": "http://127.0.0.1:3425/v1",
             "model": "group/deepseek-flash-rotate",
-            "api_key": "", "max_tokens": 8192}
+            "api_key": "", "max_tokens": 8192,
+            "show_thinking": True}
 
 def load_cfg():
     cfg = dict(DEFAULTS)
@@ -100,7 +101,7 @@ def list_models(cfg):
     with urllib.request.urlopen(req, timeout=20) as r:
         return json.loads(r.read().decode())["data"]
 
-def chat(cfg, messages, on_text=None):
+def chat(cfg, messages, on_text=None, on_reasoning=None):
     body = {"model": cfg["model"], "messages": messages, "stream": True,
             "max_tokens": cfg["max_tokens"], "tools": TOOLS, "tool_choice": "auto"}
     url = cfg["base_url"].rstrip("/") + "/chat/completions"
@@ -115,7 +116,7 @@ def chat(cfg, messages, on_text=None):
 
     try:
         with urllib.request.urlopen(req, timeout=600) as resp:
-            return _read_stream(resp, _on_text, recv)
+            return _read_stream(resp, _on_text, recv, on_reasoning)
     except KeyboardInterrupt:
         raise
     except Exception:
@@ -142,7 +143,7 @@ def _accum_args(prev, frag):
         return frag  # 全量重发且已完整
     return prev + frag
 
-def _read_stream(resp, on_text, recv=None):
+def _read_stream(resp, on_text, recv=None, on_reasoning=None):
     text, reasoning, tcs = [], [], {}
     for raw in resp:
         line = raw.decode("utf-8", "replace").strip()
@@ -162,6 +163,8 @@ def _read_stream(resp, on_text, recv=None):
                 reasoning.append(rc)
                 if recv is not None:
                     recv["n"] += 1
+                if on_reasoning:
+                    on_reasoning(rc)
             c = d.get("content")
             if c:
                 text.append(c)
@@ -436,7 +439,10 @@ def run_agent(messages, cfg, cb):
             _prune(messages)
             cb("round")
             try:
-                text, reasoning, calls = chat(cfg, messages, on_text=lambda d: cb("delta", d))
+                text, reasoning, calls = chat(
+                    cfg, messages,
+                    on_text=lambda d: cb("delta", d),
+                    on_reasoning=lambda d: cb("think_delta", d))
             except KeyboardInterrupt:
                 raise
             except Exception as e:
@@ -469,9 +475,12 @@ def run_agent(messages, cfg, cb):
         cb("done")
     return None
 
+THINK_LOG = {"last": ""}  # 上一轮完整思考过程（/think 查看）
+
 # ---------- 事件回调（终端显示） ----------
-def make_cb(on_delta):
+def make_cb(on_delta, cfg):
     state = {"sp": None}
+    think = {"buf": [], "lines": 0, "started": False, "col": 0}
 
     def stop_sp():
         sp = state["sp"]
@@ -479,17 +488,73 @@ def make_cb(on_delta):
             state["sp"] = None
             sp.stop()
 
+    def _term():
+        try:
+            sz = shutil.get_terminal_size()
+            return (sz.columns or 80), (sz.lines or 24)
+        except Exception:
+            return 80, 24
+
+    def _emit_think(d):
+        """思考过程实时流式显示（灰色缩进），同时缓存全文。"""
+        think["buf"].append(d)
+        if not cfg.get("show_thinking", True):
+            return
+        cols, _ = _term()
+        if not think["started"]:
+            stop_sp()
+            think["started"] = True
+            think["lines"] = 1
+            think["col"] = 3
+            sys.stdout.write(tc(DIM, "  ◇ "))
+        for ch in d:
+            if ch == "\n":
+                sys.stdout.write("\n" + tc(DIM, "  │ "))
+                think["lines"] += 1
+                think["col"] = 3
+                continue
+            w = 2 if unicodedata.east_asian_width(ch) in "WF" else 1
+            if think["col"] + w > cols:
+                sys.stdout.write("\n" + tc(DIM, "  │ "))
+                think["lines"] += 1
+                think["col"] = 3
+            sys.stdout.write(tc(DIM, ch))
+            think["col"] += w
+        sys.stdout.flush()
+
+    def _collapse_think():
+        """思考显示完收起为一行摘要（Cline 风格）；全文存 THINK_LOG。"""
+        if think["buf"]:
+            full = "".join(think["buf"])
+            THINK_LOG["last"] = full
+            cols, rows = _term()
+            if not think["lines"]:
+                print(tc(DIM, f"  ◇ 思考过程 · {len(full)} 字 · /think 查看"))
+            elif think["lines"] <= rows - 2:
+                sys.stdout.write(f"\r\033[{think['lines'] - 1}A\033[J")
+                print(tc(DIM, f"  ◇ 思考过程 · {len(full)} 字 · /think 查看"))
+            else:  # 超出一屏的块不回卷，原样保留在屏幕上
+                print()
+        think["buf"] = []
+        think["lines"] = 0
+        think["started"] = False
+
     def cb(kind, *a):
         if kind == "round":
             stop_sp()
+            _collapse_think()
             sp = Spinner("思考中")
             state["sp"] = sp
             sp.start()
         elif kind == "delta":
             stop_sp()
+            _collapse_think()
             on_delta(a[0])
+        elif kind == "think_delta":
+            _emit_think(a[0])
         elif kind == "tool_call":
             stop_sp()
+            _collapse_think()
             name, raw = a
             brief = raw
             try:
@@ -510,9 +575,11 @@ def make_cb(on_delta):
                 print("  " + tc(DIM, "└─ ✓ 完成"))
         elif kind == "interrupt":
             stop_sp()
+            _collapse_think()
             print(tc(YELLOW, "  ⚡ ^C 已中断本轮"))
         elif kind == "done":
             stop_sp()
+            _collapse_think()
     return cb
 
 def do_turn(cfg, messages):
@@ -524,7 +591,7 @@ def do_turn(cfg, messages):
         sys.stdout.write(d)
         sys.stdout.flush()
     try:
-        out = run_agent(messages, cfg, make_cb(on_delta))
+        out = run_agent(messages, cfg, make_cb(on_delta, cfg))
     finally:
         if state["on"]:
             print()
@@ -612,6 +679,7 @@ HELP_TEXT = """命令：
   /models [关键词]   列出 magpie 网关可用模型（可按关键词过滤）
   /model <id>        切换模型（写入 ~/.config/si/config.json 持久保存）
   /search <关键词>   直接用 bing.com 搜索（不走模型）
+  /think [on|off]    查看上一轮思考过程 / 开关实时显示（显示完自动收起）
   /jobs              后台任务列表
   /logs <id> [n]     查看后台任务日志末尾 n 行（默认 40）
   /kill <id>         停止后台任务
@@ -642,6 +710,18 @@ def handle_slash(line, cfg, messages):
             print("用法: /search <关键词>")
         else:
             cmd_search(rest)
+    elif cmd == "/think":
+        if rest.lower() in ("on", "off"):
+            cfg["show_thinking"] = (rest.lower() == "on")
+            save_cfg(cfg)
+            print(tc(GREEN, f"思考过程实时显示: {'开' if rest.lower() == 'on' else '关'}（显示完自动收起）"))
+        elif THINK_LOG["last"]:
+            txt = THINK_LOG["last"].strip()
+            if len(txt) > 8000:
+                txt = txt[:4000] + "\n…[中间省略]…\n" + txt[-4000:]
+            print(tc(DIM, txt))
+        else:
+            print(tc(DIM, "暂无思考记录 · /think on|off 开关实时显示"))
     elif cmd == "/jobs":
         cmd_jobs()
     elif cmd == "/logs":
