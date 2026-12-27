@@ -41,6 +41,7 @@ si --kill <id>         # 停止后台任务
 | `/models [关键词]` | 列出可用模型 |
 | `/model <id>` | 切换模型（持久保存） |
 | `/search <关键词>` | 直接 Bing 搜索（不走模型） |
+| `/think [on\|off]` | 查看上一轮思考过程全文 / 开关实时显示（Cline 式：流式显示，显示完自动收起为一行摘要） |
 | `/jobs` `/logs <id> [n]` `/kill <id>` | 管理后台任务 |
 | `/clear` `/resume` `/exit` | 会话管理 |
 
@@ -53,7 +54,8 @@ si --kill <id>         # 停止后台任务
   "base_url": "http://127.0.0.1:3425/v1",
   "model": "group/deepseek-flash-rotate",
   "api_key": "",
-  "max_tokens": 8192
+  "max_tokens": 8192,
+  "show_thinking": true
 }
 ```
 
