@@ -1,8 +1,8 @@
 # si
 
-一个跑在终端里的极简 CLI agent：**只有两个工具（bash + bing.com 搜索），支持后台任务**，模型经 OpenAI 兼容网关接入（默认指向本机 [magpie](https://github.com/) 网关）。
+一个跑在终端里的极简 CLI agent：**工具有 bash、bing.com 搜索、文件读写，支持后台任务**，模型经 OpenAI 兼容网关接入（默认指向本机 [magpie](https://github.com/) 网关）。
 
-纯 Python 标准库实现（≥ 3.10），零第三方依赖，单文件约 700 行。
+Rust 实现，核心逻辑在 `src/main.rs`，编译产物是单个可执行文件。
 
 ## 特性
 
@@ -12,14 +12,18 @@
 - **Bing 搜索**：agent 工具 + 人类直连命令，RSS 优先、HTML 回退
 - **流式输出 + spinner**：终端实时打字机效果，等待模型时行内旋转指示
 - **健壮性**：流式失败只在零增量时回退非流式；兼容增量/全量两种 tool_call 参数推送；超时杀整个进程组；上下文自动裁剪（工具结果只留头尾、超预算替换占位符）；会话自动保存
+- **文件工具**：`read_file`（带行号、分页）、`write_file`（写前自动备份 `.si-bak`）、`edit_file`（精确唯一匹配替换）
 
 ## 安装
 
 ```bash
 git clone https://github.com/ArchiveKey/si-agent.git
 cd si-agent
-sudo ln -sf "$PWD/si" /usr/local/bin/si   # 或 ln -sf "$PWD/si" ~/.local/bin/si
+cargo build --release
+sudo ln -sf "$PWD/target/release/si" /usr/local/bin/si   # 或 ln -sf "$PWD/target/release/si" ~/.local/bin/si
 ```
+
+也可以 `cargo install --path .`。
 
 ## 使用
 

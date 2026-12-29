@@ -1,0 +1,23 @@
+[package]
+name = "si-agent"
+version = "0.2.0"
+edition = "2021"
+description = "终端 CLI agent：bash + bing 搜索 + 文件读写 + 后台任务，OpenAI 兼容网关接入"
+license = "MIT"
+
+[[bin]]
+name = "si"
+path = "src/main.rs"
+
+[dependencies]
+ureq = { version = "2", features = ["tls", "json"] }
+serde_json = "1"
+regex = "1"
+unicode-width = "0.2"
+rustyline = "15"
+signal-hook = "0.3"
+libc = "0.2"
+
+[profile.release]
+strip = true
+lto = true

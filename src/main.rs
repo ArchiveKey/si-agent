@@ -1,0 +1,2145 @@
+// si — 终端 agent：工具有 bash、bing.com 搜索和文件读写，支持后台任务。
+// 模型经本机 magpie 网关（OpenAI 兼容）接入。
+use regex::Regex;
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::env;
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::process::CommandExt;
+use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+const DIM: &str = "2";
+const CYAN: &str = "36";
+const GREEN: &str = "32";
+const YELLOW: &str = "33";
+const RED: &str = "31";
+const MAG: &str = "35";
+
+fn home() -> PathBuf {
+    PathBuf::from(env::var_os("HOME").unwrap_or_else(|| "/".into()))
+}
+fn conf_dir() -> PathBuf {
+    home().join(".config/si")
+}
+fn conf_file() -> PathBuf {
+    conf_dir().join("config.json")
+}
+fn data_dir() -> PathBuf {
+    home().join(".local/share/si")
+}
+fn tasks_dir() -> PathBuf {
+    data_dir().join("tasks")
+}
+fn sessions_dir() -> PathBuf {
+    data_dir().join("sessions")
+}
+
+#[derive(Clone)]
+struct Config {
+    base_url: String,
+    model: String,
+    api_key: String,
+    max_tokens: i64,
+    show_thinking: bool,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            base_url: "http://127.0.0.1:3425/v1".into(),
+            model: "group/deepseek-flash-rotate".into(),
+            api_key: String::new(),
+            max_tokens: 8192,
+            show_thinking: true,
+        }
+    }
+}
+
+fn load_cfg() -> Config {
+    let mut cfg = Config::default();
+    if let Ok(txt) = fs::read_to_string(conf_file()) {
+        if let Ok(v) = serde_json::from_str::<Value>(&txt) {
+            if let Some(s) = v["base_url"].as_str() {
+                cfg.base_url = s.to_string();
+            }
+            if let Some(s) = v["model"].as_str() {
+                cfg.model = s.to_string();
+            }
+            if let Some(s) = v["api_key"].as_str() {
+                cfg.api_key = s.to_string();
+            }
+            if let Some(n) = v["max_tokens"].as_i64() {
+                cfg.max_tokens = n;
+            }
+            if let Some(b) = v["show_thinking"].as_bool() {
+                cfg.show_thinking = b;
+            }
+        }
+    }
+    if let Ok(s) = env::var("SI_BASE_URL") {
+        if !s.is_empty() {
+            cfg.base_url = s;
+        }
+    }
+    if let Ok(s) = env::var("SI_MODEL") {
+        if !s.is_empty() {
+            cfg.model = s;
+        }
+    }
+    if let Ok(s) = env::var("SI_API_KEY") {
+        if !s.is_empty() {
+            cfg.api_key = s;
+        }
+    }
+    cfg
+}
+
+fn save_cfg(cfg: &Config) {
+    let _ = fs::create_dir_all(conf_dir());
+    let v = json!({
+        "base_url": cfg.base_url,
+        "model": cfg.model,
+        "api_key": cfg.api_key,
+        "max_tokens": cfg.max_tokens,
+        "show_thinking": cfg.show_thinking,
+    });
+    if let Ok(s) = serde_json::to_string_pretty(&v) {
+        let _ = fs::write(conf_file(), s);
+    }
+}
+
+// ---------- 终端显示 ----------
+fn tc(code: &str, s: &str) -> String {
+    format!("\x1b[{}m{}\x1b[0m", code, s)
+}
+
+fn ansi_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"\x1b\[[0-9;]*m").unwrap())
+}
+
+fn wlen(s: &str) -> usize {
+    use unicode_width::UnicodeWidthStr;
+    let plain = ansi_re().replace_all(s, "");
+    UnicodeWidthStr::width(plain.as_ref())
+}
+
+fn pad(s: &str, w: usize) -> String {
+    format!("{}{}", s, " ".repeat(w.saturating_sub(wlen(s))))
+}
+
+fn box_str(lines: &[String], color: &str) -> String {
+    let w = lines.iter().map(|l| wlen(l)).max().unwrap_or(0) + 2;
+    let mut out = vec![tc(color, &format!("╭{}╮", "─".repeat(w)))];
+    for l in lines {
+        out.push(format!(
+            "{} {} {}",
+            tc(color, "│"),
+            pad(l, w - 1),
+            tc(color, "│")
+        ));
+    }
+    out.push(tc(color, &format!("╰{}╯", "─".repeat(w))));
+    out.join("\n")
+}
+
+fn banner(cfg: &Config) {
+    println!(
+        "{}",
+        box_str(
+            &[
+                "⚡ si · 工具: bash + bing_search + 文件读写 · 支持后台任务".into(),
+                format!("模型 {}", cfg.model),
+                format!("网关 {}", cfg.base_url),
+                "/help 查看命令 · Ctrl+D 退出".into(),
+            ],
+            CYAN
+        )
+    );
+}
+
+struct Spinner {
+    stop: Arc<AtomicBool>,
+    wake: std::sync::mpsc::Sender<()>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl Spinner {
+    const FRAMES: &'static str = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏";
+    fn start(label: &str) -> Spinner {
+        let stop = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let stop2 = stop.clone();
+        let label = label.to_string();
+        let handle = thread::spawn(move || {
+            let mut i = 0usize;
+            while !stop2.load(Ordering::Relaxed) {
+                let frame = Spinner::FRAMES.chars().nth(i % 10).unwrap();
+                print!("\r\x1b[2m{} {}…\x1b[0m\x1b[K", frame, label);
+                let _ = std::io::stdout().flush();
+                i += 1;
+                if rx.recv_timeout(Duration::from_millis(80)).is_ok() {
+                    break;
+                }
+            }
+            print!("\r\x1b[K");
+            let _ = std::io::stdout().flush();
+        });
+        Spinner {
+            stop,
+            wake: tx,
+            handle: Some(handle),
+        }
+    }
+    fn stop(&mut self) {
+        if let Some(h) = self.handle.take() {
+            self.stop.store(true, Ordering::Relaxed);
+            let _ = self.wake.send(());
+            let _ = h.join();
+        }
+    }
+}
+
+fn term_size() -> (usize, usize) {
+    let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
+    let ok = unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut ws) } == 0;
+    if ok && ws.ws_col > 0 && ws.ws_row > 0 {
+        (ws.ws_col as usize, ws.ws_row as usize)
+    } else {
+        (80, 24)
+    }
+}
+
+fn is_tty(fd: i32) -> bool {
+    unsafe { libc::isatty(fd) == 1 }
+}
+
+// ---------- 中断标记 ----------
+fn interrupt_flag() -> &'static Arc<AtomicBool> {
+    static FLAG: OnceLock<Arc<AtomicBool>> = OnceLock::new();
+    FLAG.get_or_init(|| Arc::new(AtomicBool::new(false)))
+}
+fn setup_signals() {
+    let _ = signal_hook::flag::register(signal_hook::consts::SIGINT, interrupt_flag().clone());
+}
+fn interrupted() -> bool {
+    interrupt_flag().load(Ordering::Relaxed)
+}
+fn clear_interrupt() {
+    interrupt_flag().store(false, Ordering::Relaxed);
+}
+
+// ---------- magpie 网关 ----------
+fn auth_headers(mut req: ureq::Request, cfg: &Config) -> ureq::Request {
+    req = req
+        .set("Content-Type", "application/json")
+        .set("User-Agent", "si-agent/1.0");
+    if !cfg.api_key.is_empty() {
+        req = req.set("Authorization", &format!("Bearer {}", cfg.api_key));
+    }
+    req
+}
+
+fn http_err(e: ureq::Error) -> String {
+    match e {
+        ureq::Error::Status(code, resp) => {
+            format!("HTTP {} {}", code, resp.status_text())
+        }
+        ureq::Error::Transport(t) => t.to_string(),
+    }
+}
+
+fn chat_agent() -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(20))
+        .timeout_read(Duration::from_secs(600))
+        .build()
+}
+
+fn list_models(cfg: &Config) -> Result<Vec<Value>, String> {
+    let url = format!("{}/models", cfg.base_url.trim_end_matches('/'));
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(20))
+        .timeout_read(Duration::from_secs(20))
+        .build();
+    let req = auth_headers(agent.get(&url), cfg);
+    let resp = req.call().map_err(http_err)?;
+    let v: Value = resp.into_json().map_err(|e| e.to_string())?;
+    v["data"]
+        .as_array()
+        .cloned()
+        .ok_or_else(|| "响应缺少 data 数组".to_string())
+}
+
+enum ChatErr {
+    Interrupted,
+    Other(String),
+}
+
+struct ChatOk {
+    text: Option<String>,
+    calls: Option<Vec<Value>>,
+}
+
+fn valid_json(s: &str) -> bool {
+    serde_json::from_str::<Value>(s).is_ok()
+}
+
+/// 合并 tool_call 参数片段，兼容两类网关：逐段增量 与 每个 chunk 推全量。
+fn accum_args(prev: &str, frag: &str) -> String {
+    if prev.is_empty() {
+        return frag.to_string();
+    }
+    if frag == prev {
+        return frag.to_string();
+    }
+    if frag.starts_with(prev) && valid_json(frag) && !valid_json(prev) {
+        return frag.to_string();
+    }
+    format!("{}{}", prev, frag)
+}
+
+fn chat(cfg: &Config, messages: &[Value], ui: &mut Ui) -> Result<ChatOk, ChatErr> {
+    let body = json!({
+        "model": cfg.model,
+        "messages": messages,
+        "stream": true,
+        "max_tokens": cfg.max_tokens,
+        "tools": tools(),
+        "tool_choice": "auto",
+    });
+    let url = format!("{}/chat/completions", cfg.base_url.trim_end_matches('/'));
+    let req = auth_headers(chat_agent().post(&url), cfg);
+    let mut recv: u64 = 0;
+    let sent = req.send_string(&body.to_string());
+    match sent {
+        Ok(resp) => match read_stream(resp, ui, &mut recv) {
+            Ok(ok) => Ok(ok),
+            Err(StreamErr::Interrupted) => Err(ChatErr::Interrupted),
+            Err(StreamErr::Failed(msg)) => {
+                // 只有流式阶段一个增量都没收到时才回退非流式；
+                // 否则已输出的文本会重复显示、请求也会重复计费
+                if recv == 0 && !interrupted() {
+                    chat_nostream(cfg, messages)
+                } else {
+                    Err(ChatErr::Other(msg))
+                }
+            }
+        },
+        Err(_) => {
+            if !interrupted() {
+                chat_nostream(cfg, messages)
+            } else {
+                Err(ChatErr::Interrupted)
+            }
+        }
+    }
+}
+
+enum StreamErr {
+    Interrupted,
+    Failed(String),
+}
+
+fn read_stream(resp: ureq::Response, ui: &mut Ui, recv: &mut u64) -> Result<ChatOk, StreamErr> {
+    let mut text = String::new();
+    let mut calls: BTreeMap<usize, (String, String, String)> = BTreeMap::new();
+    let mut reader = BufReader::new(resp.into_reader());
+    let mut buf: Vec<u8> = Vec::new();
+    loop {
+        if interrupted() {
+            return Err(StreamErr::Interrupted);
+        }
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(e) => {
+                if interrupted() {
+                    return Err(StreamErr::Interrupted);
+                }
+                return Err(StreamErr::Failed(e.to_string()));
+            }
+        }
+        let line = String::from_utf8_lossy(&buf);
+        let line = line.trim();
+        if !line.starts_with("data:") {
+            continue;
+        }
+        let payload = line[5..].trim();
+        if payload == "[DONE]" {
+            break;
+        }
+        let chunk: Value = match serde_json::from_str(payload) {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        if let Some(choices) = chunk["choices"].as_array() {
+            for ch in choices {
+                let d = &ch["delta"];
+                if let Some(rc) = d["reasoning_content"]
+                    .as_str()
+                    .or_else(|| d["reasoning"].as_str())
+                {
+                    if !rc.is_empty() {
+                        *recv += 1;
+                        ui.think_delta(rc);
+                    }
+                }
+                if let Some(c) = d["content"].as_str() {
+                    if !c.is_empty() {
+                        *recv += 1;
+                        text.push_str(c);
+                        ui.delta(c);
+                    }
+                }
+                if let Some(tcs) = d["tool_calls"].as_array() {
+                    for t in tcs {
+                        *recv += 1;
+                        let i = t["index"].as_u64().unwrap_or(0) as usize;
+                        let slot = calls.entry(i).or_insert_with(|| {
+                            (String::new(), String::new(), String::new())
+                        });
+                        if let Some(id) = t["id"].as_str() {
+                            if !id.is_empty() {
+                                slot.0 = id.to_string();
+                            }
+                        }
+                        let fnv = &t["function"];
+                        if let Some(name) = fnv["name"].as_str() {
+                            if !name.is_empty() {
+                                slot.1 = name.to_string();
+                            }
+                        }
+                        if let Some(frag) = fnv["arguments"].as_str() {
+                            if !frag.is_empty() {
+                                slot.2 = accum_args(&slot.2, frag);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let call_list: Option<Vec<Value>> = if calls.is_empty() {
+        None
+    } else {
+        Some(
+            calls
+                .into_iter()
+                .map(|(_, (id, name, args))| {
+                    json!({
+                        "id": id,
+                        "type": "function",
+                        "function": {"name": name, "arguments": args}
+                    })
+                })
+                .collect(),
+        )
+    };
+    Ok(ChatOk {
+        text: if text.is_empty() { None } else { Some(text) },
+        calls: call_list,
+    })
+}
+
+fn chat_nostream(cfg: &Config, messages: &[Value]) -> Result<ChatOk, ChatErr> {
+    let body = json!({
+        "model": cfg.model,
+        "messages": messages,
+        "max_tokens": cfg.max_tokens,
+        "tools": tools(),
+        "tool_choice": "auto",
+    });
+    let url = format!("{}/chat/completions", cfg.base_url.trim_end_matches('/'));
+    let req = auth_headers(chat_agent().post(&url), cfg);
+    let resp = match req.send_string(&body.to_string()) {
+        Ok(r) => r,
+        Err(e) => {
+            if interrupted() {
+                return Err(ChatErr::Interrupted);
+            }
+            return Err(ChatErr::Other(http_err(e)));
+        }
+    };
+    let obj: Value = match resp.into_json() {
+        Ok(v) => v,
+        Err(e) => {
+            if interrupted() {
+                return Err(ChatErr::Interrupted);
+            }
+            return Err(ChatErr::Other(e.to_string()));
+        }
+    };
+    let m = &obj["choices"][0]["message"];
+    if m.is_null() {
+        return Err(ChatErr::Other("响应缺少 choices[0].message".into()));
+    }
+    let text = m["content"].as_str().map(|s| s.to_string());
+    let calls = m["tool_calls"]
+        .as_array()
+        .filter(|a| !a.is_empty())
+        .cloned();
+    Ok(ChatOk { text, calls })
+}
+
+// ---------- 工具 1: bing_search ----------
+const UA: &str = "Mozilla/5.0 (X11; Linux x86_64; rv:132.0) Gecko/20100101 Firefox/132.0";
+
+fn strip_tags(s: &str) -> String {
+    let re = Regex::new(r"\s+").unwrap();
+    let s = s.replace('\r', " ").replace('\n', " ");
+    let mut out = String::new();
+    let mut in_tag = false;
+    for c in s.chars() {
+        match c {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(c),
+            _ => {}
+        }
+    }
+    re.replace_all(&out, " ").trim().to_string()
+}
+
+fn unescape(s: &str) -> String {
+    let mut out = String::new();
+    let mut rest = s;
+    while let Some(i) = rest.find('&') {
+        out.push_str(&rest[..i]);
+        let tail = &rest[i..];
+        if let Some(j) = tail.find(';') {
+            let ent = &tail[1..j];
+            let decoded = match ent {
+                "amp" => Some('&'),
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "quot" => Some('"'),
+                "apos" => Some('\''),
+                _ if ent.starts_with("#x") || ent.starts_with("#X") => {
+                    u32::from_str_radix(&ent[2..], 16).ok().and_then(char::from_u32)
+                }
+                _ if ent.starts_with('#') => {
+                    ent[1..].parse::<u32>().ok().and_then(char::from_u32)
+                }
+                _ => None,
+            };
+            if let Some(c) = decoded {
+                out.push(c);
+                rest = &tail[j + 1..];
+                continue;
+            }
+        }
+        out.push('&');
+        rest = &tail[1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn tag_text(block: &str, tag: &str) -> Option<String> {
+    let open = format!("<{}", tag);
+    let start = block.find(&open)?;
+    let gt = block[start..].find('>')? + start + 1;
+    let close = format!("</{}>", tag);
+    let end = block[gt..].find(&close)? + gt;
+    let mut inner = block[gt..end].trim();
+    if let Some(rest) = inner.strip_prefix("<![CDATA[") {
+        if let Some(body) = rest.strip_suffix("]]>") {
+            inner = body;
+        }
+    }
+    Some(unescape(inner))
+}
+
+fn percent_encode(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.as_bytes() {
+        let c = *b as char;
+        if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '~' | '/') {
+            out.push(c);
+        } else {
+            out.push_str(&format!("%{:02X}", b));
+        }
+    }
+    out
+}
+
+fn bing_http_get(url: &str, extra: Option<&str>) -> Result<Vec<u8>, String> {
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(20))
+        .timeout_read(Duration::from_secs(20))
+        .build();
+    let mut req = agent.get(url).set("User-Agent", UA);
+    if let Some(v) = extra {
+        req = req.set("Accept-Language", v);
+    }
+    let resp = req.call().map_err(http_err)?;
+    let mut buf = Vec::new();
+    resp.into_reader()
+        .read_to_end(&mut buf)
+        .map_err(|e| e.to_string())?;
+    Ok(buf)
+}
+
+fn bing_search(query: &str, count: i64) -> Vec<Value> {
+    let count = count.clamp(1, 20) as usize;
+    let q = percent_encode(query);
+    let mut errs: Vec<String> = Vec::new();
+    for base in ["https://www.bing.com", "https://cn.bing.com"] {
+        let url = format!(
+            "{}/search?q={}&format=rss&count={}&setmkt=zh-CN",
+            base, q, count
+        );
+        match bing_http_get(&url, None) {
+            Ok(bytes) => {
+                let xml = String::from_utf8_lossy(&bytes).to_string();
+                let items = xml_items(&xml);
+                if !items.is_empty() {
+                    let out: Vec<Value> = items
+                        .into_iter()
+                        .take(count)
+                        .map(|block| {
+                            let title = tag_text(&block, "title").unwrap_or_default();
+                            let link = tag_text(&block, "link").unwrap_or_default();
+                            let desc = tag_text(&block, "description").unwrap_or_default();
+                            json!({
+                                "title": strip_tags(&title),
+                                "url": link.trim(),
+                                "snippet": strip_tags(&desc),
+                            })
+                        })
+                        .collect();
+                    return out;
+                }
+                errs.push(format!("{}: RSS 无结果", base));
+            }
+            Err(e) => errs.push(format!("{}: {}", base, e)),
+        }
+    }
+    match bing_http_get(
+        &format!(
+            "https://cn.bing.com/search?q={}&count={}&setmkt=zh-CN",
+            q, count
+        ),
+        Some("zh-CN,zh;q=0.9"),
+    ) {
+        Ok(bytes) => {
+            let html = String::from_utf8_lossy(&bytes).to_string();
+            let re = Regex::new(
+                r#"(?s)<li class="b_algo".*?<h2[^>]*><a[^>]+href="([^"]+)"[^>]*>(.*?)</a></h2>(.*?)</li>"#,
+            )
+            .unwrap();
+            let pre = Regex::new(r"(?s)<p[^>]*>(.*?)</p>").unwrap();
+            let mut out = Vec::new();
+            for m in re.captures_iter(&html) {
+                let snip = pre
+                    .captures(&m[3])
+                    .map(|c| strip_tags(&c[1]))
+                    .unwrap_or_default();
+                out.push(json!({
+                    "title": strip_tags(&m[2]),
+                    "url": &m[1],
+                    "snippet": snip,
+                }));
+                if out.len() >= count {
+                    break;
+                }
+            }
+            if !out.is_empty() {
+                return out;
+            }
+            errs.push("HTML: 未解析到结果".into());
+        }
+        Err(e) => errs.push(format!("HTML: {}", e)),
+    }
+    vec![json!({"error": errs.join("; ")})]
+}
+
+fn xml_items(xml: &str) -> Vec<String> {
+    let re = Regex::new(r"(?s)<item[^>]*>(.*?)</item>").unwrap();
+    re.captures_iter(xml)
+        .map(|c| c[1].to_string())
+        .collect()
+}
+
+// ---------- 工具 2: bash（含后台任务） ----------
+fn trunc_mid(s: &str, limit: usize, marker: impl Fn(usize) -> String) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    if chars.len() <= limit {
+        return s.to_string();
+    }
+    let half = limit / 2;
+    let omitted = chars.len() - limit;
+    let head: String = chars[..half].iter().collect();
+    let tail: String = chars[chars.len() - half..].iter().collect();
+    format!("{}{}{}", head, marker(omitted), tail)
+}
+
+fn trunc_out(s: &str, limit: usize) -> String {
+    trunc_mid(s, limit, |n| {
+        format!("\n…[输出过长，中间省略 {} 字符]…\n", n)
+    })
+}
+
+fn headtail(s: &str, limit: usize) -> String {
+    trunc_mid(s, limit, |n| format!("\n…[中间省略 {} 字符]…\n", n))
+}
+
+const CTX_BUDGET: usize = 120000;
+
+fn char_len(s: &str) -> usize {
+    s.chars().count()
+}
+
+fn value_content_len(v: &Value) -> usize {
+    match &v["content"] {
+        Value::String(s) => char_len(s),
+        Value::Null => 0,
+        _ => char_len(&v["content"].to_string()),
+    }
+}
+
+fn prune(messages: &mut Vec<Value>) {
+    let size = |m: &Vec<Value>| -> usize { m.iter().map(value_content_len).sum() };
+    if size(messages) <= CTX_BUDGET {
+        return;
+    }
+    let tool_idx: Vec<usize> = messages
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| m["role"] == "tool")
+        .map(|(i, _)| i)
+        .collect();
+    let keep_start = tool_idx.len().saturating_sub(4);
+    let keep: Vec<usize> = tool_idx[keep_start..].to_vec();
+    for i in tool_idx {
+        if size(messages) <= CTX_BUDGET {
+            break;
+        }
+        if keep.contains(&i) {
+            continue;
+        }
+        messages[i]["content"] = json!("(早期工具输出已裁剪以节省上下文)");
+    }
+}
+
+static SESSION_CWD: OnceLock<RwLock<PathBuf>> = OnceLock::new();
+
+fn session_cwd_lock() -> &'static RwLock<PathBuf> {
+    SESSION_CWD.get_or_init(|| {
+        RwLock::new(env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
+    })
+}
+fn get_cwd() -> PathBuf {
+    session_cwd_lock().read().unwrap().clone()
+}
+fn set_cwd(p: PathBuf) {
+    *session_cwd_lock().write().unwrap() = p;
+}
+
+fn user_shell() -> String {
+    match env::var("SHELL") {
+        Ok(s) if s.ends_with("bash") || s.ends_with("zsh") => s,
+        _ => "/bin/bash".into(),
+    }
+}
+
+fn shell_quote(s: &str) -> String {
+    if !s.is_empty()
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "_@%+=:,./-".contains(c))
+    {
+        s.to_string()
+    } else {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
+}
+
+fn now_fmt(fmt: &str) -> String {
+    unsafe {
+        let mut t: libc::time_t = 0;
+        libc::time(&mut t);
+        let mut tm: libc::tm = std::mem::zeroed();
+        libc::localtime_r(&t, &mut tm);
+        let cfmt = std::ffi::CString::new(fmt).unwrap();
+        let mut buf = [0u8; 64];
+        let n = libc::strftime(
+            buf.as_mut_ptr() as *mut libc::c_char,
+            buf.len(),
+            cfmt.as_ptr(),
+            &tm,
+        );
+        String::from_utf8_lossy(&buf[..n]).to_string()
+    }
+}
+
+fn random_hex2() -> String {
+    let mut b = [0u8; 2];
+    let ok = fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut b))
+        .is_ok();
+    if !ok {
+        let n = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.subsec_nanos())
+            .unwrap_or(0);
+        b = [(n & 0xff) as u8, ((n >> 8) & 0xff) as u8];
+    }
+    format!("{:02x}{:02x}", b[0], b[1])
+}
+
+#[derive(Clone)]
+struct TaskMeta {
+    id: String,
+    pid: u32,
+    cmd: String,
+    log: String,
+    exit_file: String,
+    started: String,
+}
+
+impl TaskMeta {
+    fn to_json(&self) -> Value {
+        json!({
+            "id": self.id,
+            "pid": self.pid,
+            "cmd": self.cmd,
+            "log": self.log,
+            "exit_file": self.exit_file,
+            "started": self.started,
+        })
+    }
+    fn from_json(v: &Value) -> Option<TaskMeta> {
+        Some(TaskMeta {
+            id: v["id"].as_str()?.to_string(),
+            pid: v["pid"].as_u64()? as u32,
+            cmd: v["cmd"].as_str().unwrap_or("").to_string(),
+            log: v["log"].as_str().unwrap_or("").to_string(),
+            exit_file: v["exit_file"].as_str().unwrap_or("").to_string(),
+            started: v["started"].as_str().unwrap_or("").to_string(),
+        })
+    }
+}
+
+fn start_background(command: &str, cwd: Option<String>) -> Result<TaskMeta, String> {
+    let cwd = cwd
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(get_cwd);
+    fs::create_dir_all(tasks_dir()).map_err(|e| e.to_string())?;
+    let tid = format!("{}-{}", now_fmt("%m%d-%H%M%S"), random_hex2());
+    let log = tasks_dir().join(format!("{}.log", tid));
+    let exitfile = tasks_dir().join(format!("{}.exit", tid));
+    let wrapper = format!(
+        "cd {} 2>/dev/null ; ( {} ) ; code=$? ; echo $code > {}",
+        shell_quote(&cwd.to_string_lossy()),
+        command,
+        shell_quote(&exitfile.to_string_lossy())
+    );
+    let f = fs::File::create(&log).map_err(|e| e.to_string())?;
+    let f2 = f.try_clone().map_err(|e| e.to_string())?;
+    let mut cmd = Command::new(user_shell());
+    cmd.arg("-c")
+        .arg(&wrapper)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(f))
+        .stderr(Stdio::from(f2))
+        .current_dir(&cwd);
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+    let child = cmd.spawn().map_err(|e| e.to_string())?;
+    let meta = TaskMeta {
+        id: tid.clone(),
+        pid: child.id(),
+        cmd: command.to_string(),
+        log: log.to_string_lossy().to_string(),
+        exit_file: exitfile.to_string_lossy().to_string(),
+        started: now_fmt("%Y-%m-%dT%H:%M:%S"),
+    };
+    let _ = fs::write(
+        tasks_dir().join(format!("{}.json", tid)),
+        meta.to_json().to_string(),
+    );
+    Ok(meta)
+}
+
+fn task_status(meta: &TaskMeta) -> (String, Option<i32>) {
+    if Path::new(&meta.exit_file).exists() {
+        let code = fs::read_to_string(&meta.exit_file)
+            .ok()
+            .and_then(|s| s.trim().parse::<i32>().ok());
+        return ("完成".into(), code);
+    }
+    if Path::new(&format!("/proc/{}", meta.pid)).exists() {
+        return ("运行中".into(), None);
+    }
+    ("已退出(异常终止)".into(), None)
+}
+
+fn list_tasks() -> Vec<(TaskMeta, String, Option<i32>)> {
+    let _ = fs::create_dir_all(tasks_dir());
+    let mut files: Vec<PathBuf> = fs::read_dir(tasks_dir())
+        .map(|rd| {
+            rd.filter_map(|e| e.ok())
+                .map(|e| e.path())
+                .filter(|p| p.extension().map(|x| x == "json").unwrap_or(false))
+                .collect()
+        })
+        .unwrap_or_default();
+    files.sort();
+    let mut rows = Vec::new();
+    for jf in files {
+        let meta = fs::read_to_string(&jf)
+            .ok()
+            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+            .and_then(|v| TaskMeta::from_json(&v));
+        if let Some(meta) = meta {
+            let (st, code) = task_status(&meta);
+            rows.push((meta, st, code));
+        }
+    }
+    rows
+}
+
+fn find_task(tid: &str) -> Option<(TaskMeta, String, Option<i32>)> {
+    list_tasks()
+        .into_iter()
+        .find(|(m, _, _)| m.id == tid || m.id.starts_with(tid))
+}
+
+enum ToolErr {
+    Interrupted,
+    Msg(String),
+}
+
+fn kill_group(pid: u32, sig: i32) {
+    unsafe {
+        libc::kill(-(pid as i32), sig);
+    }
+}
+
+fn run_shell(cmd: &str, cwd: PathBuf, timeout: i64) -> Result<String, ToolErr> {
+    let full = format!(
+        "{}\n__si_rc=$?\nprintf '\\n__SI_CWD__%s' \"$PWD\"\nexit $__si_rc",
+        cmd
+    );
+    let mut command = Command::new(user_shell());
+    command
+        .arg("-c")
+        .arg(&full)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .current_dir(&cwd);
+    unsafe {
+        command.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+    let mut child = command.spawn().map_err(|e| ToolErr::Msg(e.to_string()))?;
+    let mut out_pipe = child.stdout.take().unwrap();
+    let mut err_pipe = child.stderr.take().unwrap();
+    let out_t = thread::spawn(move || {
+        let mut v = Vec::new();
+        let _ = out_pipe.read_to_end(&mut v);
+        v
+    });
+    let err_t = thread::spawn(move || {
+        let mut v = Vec::new();
+        let _ = err_pipe.read_to_end(&mut v);
+        v
+    });
+    let timeout_d = Duration::from_secs(timeout.max(0) as u64);
+    let start = Instant::now();
+    let mut timed_out = false;
+    let status;
+    loop {
+        match child.try_wait() {
+            Ok(Some(st)) => {
+                status = Some(st);
+                break;
+            }
+            Ok(None) => {}
+            Err(_) => {
+                status = None;
+                break;
+            }
+        }
+        if interrupted() {
+            kill_group(child.id(), libc::SIGKILL);
+            let _ = child.wait();
+            let _ = out_t.join();
+            let _ = err_t.join();
+            return Err(ToolErr::Interrupted);
+        }
+        if start.elapsed() >= timeout_d {
+            timed_out = true;
+            kill_group(child.id(), libc::SIGKILL);
+            let _ = child.wait();
+            status = None;
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    let out = String::from_utf8_lossy(&out_t.join().unwrap_or_default()).to_string();
+    let err = String::from_utf8_lossy(&err_t.join().unwrap_or_default()).to_string();
+    let code = status.and_then(|s| s.code()).unwrap_or(-1);
+
+    let mut body = String::new();
+    let mut note = String::new();
+    let mut out_buf = out;
+    if let Some(idx) = out_buf.rfind("__SI_CWD__") {
+        let tail = &out_buf[idx + "__SI_CWD__".len()..];
+        let new_cwd = tail.trim().lines().next().unwrap_or("").trim().to_string();
+        out_buf.truncate(idx);
+        out_buf = out_buf.trim_end_matches('\n').to_string();
+        if !new_cwd.is_empty() && Path::new(&new_cwd).is_dir() {
+            if PathBuf::from(&new_cwd) != cwd {
+                note = format!("\n[cwd 已切换 → {}]", new_cwd);
+            }
+            set_cwd(PathBuf::from(new_cwd));
+        }
+    }
+    let trimmed_out = out_buf.trim().to_string();
+    let trimmed_err = err.trim().to_string();
+    body.push_str(&trimmed_out);
+    if !trimmed_err.is_empty() {
+        if !body.is_empty() {
+            body.push_str("\n[stderr]\n");
+        }
+        body.push_str(&trimmed_err);
+    }
+    if timed_out {
+        return Ok(format!(
+            "[超时 {}s，已终止整个进程组]\n{}\n提示: 长任务请改用 run_in_background=true 放到后台",
+            timeout,
+            trunc_out(&body, 12000)
+        ));
+    }
+    let mut shown = trunc_out(&body, 12000);
+    if shown.is_empty() {
+        shown = "(无输出)".into();
+    }
+    Ok(format!("[exit {}]{}\n{}", code, note, shown))
+}
+
+fn bash_tool(
+    command: &str,
+    timeout: i64,
+    run_in_background: bool,
+    cwd: Option<String>,
+) -> Result<String, ToolErr> {
+    if run_in_background {
+        let meta =
+            start_background(command, cwd).map_err(|e| ToolErr::Msg(e.to_string()))?;
+        return Ok(format!(
+            "后台任务已启动（真实 shell: {}）:\n  id={}  pid={}\n  日志={}\n跟踪进度: 用 bash 读取日志文件；停止任务: bash 执行 kill -TERM -{}",
+            user_shell(),
+            meta.id,
+            meta.pid,
+            meta.log,
+            meta.pid
+        ));
+    }
+    let dir = cwd
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(get_cwd);
+    run_shell(command, dir, timeout)
+}
+
+// ---------- 工具 3/4/5: read_file / write_file / edit_file ----------
+const READ_MAX_LINES: i64 = 2000;
+const READ_LINE_MAX: usize = 2000;
+const READ_CHAR_LIMIT: usize = 60000;
+
+fn normalize_abs(p: PathBuf) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in p.components() {
+        match comp {
+            Component::Prefix(_) | Component::RootDir => out.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push("..");
+                }
+            }
+            Component::Normal(c) => out.push(c),
+        }
+    }
+    out
+}
+
+/// ~ 与相对路径（相对会话工作目录）展开为绝对路径。
+fn expand_path(p: &str) -> PathBuf {
+    let path = if p == "~" {
+        home()
+    } else if let Some(rest) = p.strip_prefix("~/") {
+        home().join(rest)
+    } else {
+        PathBuf::from(p)
+    };
+    let abs = if path.is_absolute() {
+        path
+    } else {
+        get_cwd().join(path)
+    };
+    normalize_abs(abs)
+}
+
+/// 写入前把原内容备份为 <文件名>.si-bak，返回提示文本。
+fn backup(p: &Path) -> String {
+    let name = p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+    let bak = p.with_file_name(format!("{}.si-bak", name));
+    match fs::copy(p, bak) {
+        Ok(_) => format!("（原内容已备份为 {}.si-bak）", name),
+        Err(_) => "（备份失败，已继续写入）".to_string(),
+    }
+}
+
+fn read_file_tool(path: &str, offset: i64, limit: Option<i64>) -> String {
+    let p = expand_path(path);
+    let disp = p.to_string_lossy();
+    if p.is_dir() {
+        return format!("错误: 这是一个目录，请用 bash ls 查看: {}", disp);
+    }
+    let raw = match fs::read(&p) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return format!("错误: 文件不存在: {}", disp)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            return format!("错误: 无读取权限: {}", disp)
+        }
+        Err(e) => return format!("错误: 读取失败: {}", e),
+    };
+    let head_bytes = &raw[..raw.len().min(8192)];
+    if head_bytes.contains(&0) {
+        return format!("[二进制文件 {} 字节，未显示] {}", raw.len(), disp);
+    }
+    let text = String::from_utf8_lossy(&raw);
+    let lines: Vec<&str> = text.lines().collect();
+    let total = lines.len();
+    if total == 0 {
+        return format!("# {}（空文件）", disp);
+    }
+    let offset = offset.max(1) as usize;
+    if offset > total {
+        return format!("错误: offset={} 超出总行数 {}", offset, total);
+    }
+    let limit = limit.filter(|&n| n != 0).unwrap_or(READ_MAX_LINES) as usize;
+    let mut out: Vec<String> = Vec::new();
+    let mut chars = 0usize;
+    let mut end = total.min(offset - 1 + limit);
+    for i in offset..=end {
+        let mut ln = lines[i - 1].to_string();
+        if char_len(&ln) > READ_LINE_MAX {
+            let orig = char_len(&ln);
+            ln = format!(
+                "{} …[本行截断，共 {} 字符]",
+                ln.chars().take(READ_LINE_MAX).collect::<String>(),
+                orig
+            );
+        }
+        out.push(format!("{:>6}\t{}", i, ln));
+        chars += char_len(&ln) + 8;
+        if chars >= READ_CHAR_LIMIT {
+            out.push(format!("…[已达返回上限 {} 字符]", READ_CHAR_LIMIT));
+            end = i;
+            break;
+        }
+    }
+    let mut res = format!("# {}（共 {} 行）\n{}", disp, total, out.join("\n"));
+    if end < total {
+        res.push_str(&format!(
+            "\n[显示 {}-{} 行，后续还有 {} 行，用 offset={} 继续读]",
+            offset,
+            end,
+            total - end,
+            end + 1
+        ));
+    }
+    res
+}
+
+fn write_file_tool(path: &str, content: &str) -> String {
+    let p = expand_path(path);
+    let disp = p.to_string_lossy();
+    if p.is_dir() {
+        return format!("错误: 目标是目录，无法写入: {}", disp);
+    }
+    if let Some(parent) = p.parent() {
+        if let Err(e) = fs::create_dir_all(parent) {
+            return format!("错误: 写入失败: {}", e);
+        }
+    }
+    let bak = if p.exists() { backup(&p) } else { String::new() };
+    match fs::write(&p, content) {
+        Ok(_) => format!(
+            "✓ 已写入 {}（{} 行 / {} 字符）{}",
+            disp,
+            content.lines().count(),
+            char_len(content),
+            bak
+        ),
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            format!("错误: 无写入权限: {}", disp)
+        }
+        Err(e) => format!("错误: 写入失败: {}", e),
+    }
+}
+
+fn edit_file_tool(path: &str, old_string: &str, new_string: &str, replace_all: bool) -> String {
+    let p = expand_path(path);
+    let disp = p.to_string_lossy();
+    if old_string.is_empty() {
+        return "错误: old_string 不能为空（新建文件用 write_file，清空文件也用 write_file）".into();
+    }
+    let text = match fs::read_to_string(&p) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return format!("错误: 文件不存在: {}（新建文件请用 write_file）", disp)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+            return format!("错误: 非文本文件，无法编辑: {}", disp)
+        }
+        Err(e) => return format!("错误: 读取失败: {}", e),
+    };
+    let n = text.matches(old_string).count();
+    if n == 0 {
+        return "错误: old_string 未找到。缩进、空格、换行必须与原文完全一致；可先用 read_file 确认原文再重试".into();
+    }
+    if n > 1 && !replace_all {
+        return format!(
+            "错误: old_string 出现 {} 次，不唯一。请带上更多上下文使其唯一，或设 replace_all=true",
+            n
+        );
+    }
+    let new_text = if replace_all {
+        text.replace(old_string, new_string)
+    } else {
+        text.replacen(old_string, new_string, 1)
+    };
+    let bak = backup(&p);
+    if let Err(e) = fs::write(&p, new_text) {
+        return format!("错误: 写入失败: {}", e);
+    }
+    let cnt = if replace_all { n } else { 1 };
+    format!("✓ 已替换 {} 处 → {}{}", cnt, disp, bak)
+}
+
+fn tools() -> Value {
+    static TOOLS: OnceLock<Value> = OnceLock::new();
+    TOOLS
+        .get_or_init(|| {
+            json!([
+                {"type": "function", "function": {
+                    "name": "bash",
+                    "description": "在 bash 中执行一条 shell 命令并返回输出。适合读写文件、运行脚本、安装软件、curl 抓网页等一切本地操作。",
+                    "parameters": {"type": "object", "properties": {
+                        "command": {"type": "string", "description": "要执行的 bash 命令"},
+                        "timeout": {"type": "integer", "description": "前台运行超时秒数，默认 120"},
+                        "run_in_background": {"type": "boolean", "description": "true 时放到后台运行，立即返回任务 id 和日志路径"},
+                        "cwd": {"type": "string", "description": "工作目录，默认当前目录"}},
+                        "required": ["command"]}}},
+                {"type": "function", "function": {
+                    "name": "bing_search",
+                    "description": "使用 bing.com 搜索网页，返回标题、链接、摘要列表。需要实时信息、外部文档、报错原因时使用。",
+                    "parameters": {"type": "object", "properties": {
+                        "query": {"type": "string", "description": "搜索关键词"},
+                        "count": {"type": "integer", "description": "结果条数，默认 8"}},
+                        "required": ["query"]}}},
+                {"type": "function", "function": {
+                    "name": "read_file",
+                    "description": "读取一个文本文件，带行号输出。大文件用 offset/limit 分页。",
+                    "parameters": {"type": "object", "properties": {
+                        "path": {"type": "string", "description": "文件路径（相对路径基于当前工作目录，支持 ~）"},
+                        "offset": {"type": "integer", "description": "起始行号（从 1 开始），默认 1"},
+                        "limit": {"type": "integer", "description": "读取行数，默认 2000"}},
+                        "required": ["path"]}}},
+                {"type": "function", "function": {
+                    "name": "write_file",
+                    "description": "把内容写入文件：新建文件或整体覆盖已有文件（覆盖前自动备份原内容为 <文件名>.si-bak）。适合新建文件或大规模改写。",
+                    "parameters": {"type": "object", "properties": {
+                        "path": {"type": "string", "description": "目标文件路径"},
+                        "content": {"type": "string", "description": "完整文件内容"}},
+                        "required": ["path", "content"]}}},
+                {"type": "function", "function": {
+                    "name": "edit_file",
+                    "description": "对已有文件做精确字符串替换的局部编辑：old_string 必须与文件原文完全一致（含缩进和换行）且在文件中唯一。比用 bash sed 更安全可靠。",
+                    "parameters": {"type": "object", "properties": {
+                        "path": {"type": "string", "description": "目标文件路径"},
+                        "old_string": {"type": "string", "description": "要被替换的原文片段（必须唯一）"},
+                        "new_string": {"type": "string", "description": "替换后的新文本，删除内容时传空串"},
+                        "replace_all": {"type": "boolean", "description": "true 时替换所有匹配，默认只替换第一处"}},
+                        "required": ["path", "old_string", "new_string"]}}}
+            ])
+        })
+        .clone()
+}
+
+fn truthy(v: &Value) -> bool {
+    match v {
+        Value::Bool(b) => *b,
+        Value::Number(n) => n.as_f64().map(|x| x != 0.0).unwrap_or(false),
+        Value::String(s) => !s.is_empty(),
+        Value::Array(a) => !a.is_empty(),
+        Value::Object(o) => !o.is_empty(),
+        Value::Null => false,
+    }
+}
+
+fn dispatch(name: &str, args: &Value) -> Result<String, ToolErr> {
+    match name {
+        "bash" => {
+            let command = args["command"].as_str().unwrap_or("");
+            let timeout = args["timeout"]
+                .as_i64()
+                .or_else(|| args["timeout"].as_str().and_then(|s| s.parse().ok()))
+                .filter(|&n| n != 0)
+                .unwrap_or(120);
+            let background = truthy(&args["run_in_background"]);
+            let cwd = args["cwd"].as_str().map(|s| s.to_string());
+            bash_tool(command, timeout, background, cwd)
+        }
+        "bing_search" => {
+            let query = args["query"].as_str().unwrap_or("");
+            let count = args["count"]
+                .as_i64()
+                .filter(|&n| n != 0)
+                .unwrap_or(8);
+            Ok(serde_json::to_string_pretty(&bing_search(query, count)).unwrap_or_default())
+        }
+        "read_file" => {
+            let path = args["path"].as_str().unwrap_or("");
+            let offset = args["offset"].as_i64().filter(|&n| n != 0).unwrap_or(1);
+            let limit = args["limit"].as_i64();
+            Ok(read_file_tool(path, offset, limit))
+        }
+        "write_file" => Ok(write_file_tool(
+            args["path"].as_str().unwrap_or(""),
+            args["content"].as_str().unwrap_or(""),
+        )),
+        "edit_file" => Ok(edit_file_tool(
+            args["path"].as_str().unwrap_or(""),
+            args["old_string"].as_str().unwrap_or(""),
+            args["new_string"].as_str().unwrap_or(""),
+            truthy(&args["replace_all"]),
+        )),
+        _ => Ok(format!("未知工具: {}", name)),
+    }
+}
+
+const SYSTEM_PROMPT: &str = "你是 si，一个直接运行在用户 Linux 终端里的 CLI agent（Arch Linux，工作目录即用户启动 si 的目录）。
+
+你的工具：
+1. bash —— 执行任意 shell 命令（跑脚本、装软件、目录操作、管道过滤、curl 抓网页……）。
+2. read_file —— 读文件（带行号输出，支持 offset/limit 分页）。
+3. write_file —— 写文件（新建或整体覆盖，覆盖前自动备份为 <文件名>.si-bak）。
+4. edit_file —— 精确替换编辑已有文件（old_string 唯一匹配；局部修改首选，比 sed 安全）。
+5. bing_search —— 用 bing.com 搜索网页。需要实时信息、外部文档、不确定的事实时使用。
+
+工具选择：读、写、改代码和文本文件时优先用 read_file / write_file / edit_file，不要用 cat / echo / sed 拼接凑合；需要管道、grep、批量处理或执行时才用 bash。修改文件前先 read_file 看清原文，edit_file 的 old_string 要带足上下文保证唯一。
+
+执行环境（真实环境，无任何隔离/沙箱）：
+- 命令直接运行在用户的真实 shell（$SHELL，继承 si 启动时的完整环境变量），改动会真实作用于这台机器。
+- 同一会话内工作目录跨命令持续生效：第一条命令里 cd 之后，后续命令（包括文件工具的相对路径）都在新目录执行；工具结果会用 [cwd 已切换 → …] 标注目录变化。
+- 前台命令默认 120 秒超时；编译、下载、训练等耗时任务必须设 run_in_background=true 放后台，之后隔一会儿用 bash 读取返回的日志文件跟踪进度。
+- 工具结果中的事实优先于你的记忆；拿不准就先 bing_search。
+- 破坏性操作（大范围 rm -rf、格式化磁盘、覆盖重要文件等）先向用户确认再执行。
+- 用用户所用的语言回答（默认中文），简洁、直接、先给结论。";
+
+fn system_msg() -> Value {
+    json!({"role": "system", "content": SYSTEM_PROMPT})
+}
+
+// ---------- 界面渲染器（回调） ----------
+fn think_log() -> &'static Mutex<String> {
+    static LOG: OnceLock<Mutex<String>> = OnceLock::new();
+    LOG.get_or_init(|| Mutex::new(String::new()))
+}
+
+struct Ui {
+    show_thinking: bool,
+    sp: Option<Spinner>,
+    think_buf: String,
+    think_lines: usize,
+    think_started: bool,
+    think_col: usize,
+    text_on: bool,
+}
+
+impl Ui {
+    fn new(show_thinking: bool) -> Ui {
+        Ui {
+            show_thinking,
+            sp: None,
+            think_buf: String::new(),
+            think_lines: 0,
+            think_started: false,
+            think_col: 0,
+            text_on: false,
+        }
+    }
+    fn stop_sp(&mut self) {
+        if let Some(mut sp) = self.sp.take() {
+            sp.stop();
+        }
+    }
+    fn collapse_think(&mut self) {
+        if !self.think_buf.is_empty() {
+            let full = std::mem::take(&mut self.think_buf);
+            let n = char_len(&full);
+            *think_log().lock().unwrap() = full;
+            let (_, rows) = term_size();
+            if self.think_lines == 0 {
+                println!("{}", tc(DIM, &format!("  ◇ 思考过程 · {} 字 · /think 查看", n)));
+            } else if self.think_lines <= rows.saturating_sub(2) {
+                print!("\r\x1b[{}A\x1b[J", self.think_lines - 1);
+                println!("{}", tc(DIM, &format!("  ◇ 思考过程 · {} 字 · /think 查看", n)));
+            } else {
+                println!();
+            }
+        }
+        self.think_buf.clear();
+        self.think_lines = 0;
+        self.think_started = false;
+    }
+    fn round(&mut self) {
+        self.stop_sp();
+        self.collapse_think();
+        let sp = Spinner::start("思考中");
+        self.sp = Some(sp);
+    }
+    fn delta(&mut self, d: &str) {
+        self.stop_sp();
+        self.collapse_think();
+        if !self.text_on {
+            print!("{}", tc(CYAN, "si ❯ "));
+            self.text_on = true;
+        }
+        print!("{}", d);
+        let _ = std::io::stdout().flush();
+    }
+    fn think_delta(&mut self, d: &str) {
+        self.think_buf.push_str(d);
+        if !self.show_thinking {
+            return;
+        }
+        let (cols, _) = term_size();
+        if !self.think_started {
+            self.stop_sp();
+            self.think_started = true;
+            self.think_lines = 1;
+            self.think_col = 3;
+            print!("{}", tc(DIM, "  ◇ "));
+        }
+        for ch in d.chars() {
+            if ch == '\n' {
+                print!("\n{}", tc(DIM, "  │ "));
+                self.think_lines += 1;
+                self.think_col = 3;
+                continue;
+            }
+            let w = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+            if self.think_col + w > cols {
+                print!("\n{}", tc(DIM, "  │ "));
+                self.think_lines += 1;
+                self.think_col = 3;
+            }
+            print!("{}", tc(DIM, &ch.to_string()));
+            self.think_col += w;
+        }
+        let _ = std::io::stdout().flush();
+    }
+    fn tool_call(&mut self, name: &str, raw: &str) {
+        self.stop_sp();
+        self.collapse_think();
+        let brief = serde_json::from_str::<Value>(raw)
+            .ok()
+            .and_then(|j| {
+                ["command", "query", "path"]
+                    .iter()
+                    .find_map(|k| j[*k].as_str().map(|s| s.to_string()))
+            })
+            .unwrap_or_else(|| raw.to_string());
+        let brief: String = brief
+            .replace('\n', " ⇢ ")
+            .chars()
+            .take(140)
+            .collect();
+        println!(
+            "{}{}{}",
+            tc(DIM, "  ┌─ "),
+            tc(MAG, &format!("⚙ {}", name)),
+            tc(DIM, &format!("  {}", brief))
+        );
+    }
+    fn tool_result(&mut self, _name: &str, s: &str) {
+        let code_re = Regex::new(r"^\[exit (-?\d+)\]").unwrap();
+        if let Some(c) = code_re.captures(s) {
+            let code: i32 = c[1].parse().unwrap_or(0);
+            let color = if code == 0 { GREEN } else { RED };
+            let mark = if code == 0 { "✓" } else { "✗" };
+            println!("{}{}", tc(DIM, "  └─ "), tc(color, &format!("{} exit {}", mark, code)));
+        } else if s.starts_with('✓') {
+            println!("{}{}", tc(DIM, "  └─ "), tc(GREEN, "✓ 完成"));
+        } else if s.starts_with("错误") {
+            let first = s.lines().next().unwrap_or("");
+            let short: String = first.chars().take(90).collect();
+            println!("{}{}", tc(DIM, "  └─ "), tc(RED, &format!("✗ {}", short)));
+        } else {
+            println!("  {}✓ 完成", tc(DIM, "└─ "));
+        }
+    }
+    fn interrupt(&mut self) {
+        self.stop_sp();
+        self.collapse_think();
+        println!("{}", tc(YELLOW, "  ⚡ ^C 已中断本轮"));
+    }
+    fn done(&mut self) {
+        self.stop_sp();
+        self.collapse_think();
+    }
+}
+
+// ---------- agent 循环 ----------
+const MAX_ROUNDS: usize = 30;
+
+fn run_agent(messages: &mut Vec<Value>, cfg: &Config, ui: &mut Ui) -> Option<String> {
+    let res = run_agent_inner(messages, cfg, ui);
+    ui.done();
+    res
+}
+
+fn run_agent_inner(messages: &mut Vec<Value>, cfg: &Config, ui: &mut Ui) -> Option<String> {
+    for _ in 0..MAX_ROUNDS {
+        prune(messages);
+        ui.round();
+        let res = chat(cfg, messages, ui);
+        let (text, calls) = match res {
+            Ok(ok) => (ok.text, ok.calls),
+            Err(ChatErr::Interrupted) => {
+                ui.interrupt();
+                return None;
+            }
+            Err(ChatErr::Other(msg)) => {
+                println!("  {}", tc(RED, &format!("✗ 请求失败: {}", msg)));
+                return None;
+            }
+        };
+        let mut msg = json!({"role": "assistant", "content": text.clone().unwrap_or_default()});
+        if let Some(calls) = calls {
+            msg["tool_calls"] = Value::Array(calls.clone());
+            messages.push(msg);
+            for c in &calls {
+                if interrupted() {
+                    ui.interrupt();
+                    return None;
+                }
+                let name = c["function"]["name"].as_str().unwrap_or("");
+                let raw = c["function"]["arguments"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("{}");
+                ui.tool_call(name, raw);
+                let result = match serde_json::from_str::<Value>(raw) {
+                    Err(e) => format!("参数或执行错误: {}", e),
+                    Ok(args) => match dispatch(name, &args) {
+                        Ok(r) => r,
+                        Err(ToolErr::Interrupted) => {
+                            ui.interrupt();
+                            return None;
+                        }
+                        Err(ToolErr::Msg(e)) => format!("参数或执行错误: {}", e),
+                    },
+                };
+                ui.tool_result(name, &result);
+                let call_id = c["id"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| {
+                        let t = SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .map(|d| d.as_secs_f64())
+                            .unwrap_or(0.0);
+                        format!("call_{}", t)
+                    });
+                messages.push(json!({
+                    "role": "tool",
+                    "tool_call_id": call_id,
+                    "content": headtail(&result, 4000),
+                }));
+            }
+            continue;
+        }
+        messages.push(msg);
+        return text;
+    }
+    println!("{}", tc(YELLOW, "已达最大工具轮次，停止本轮"));
+    None
+}
+
+fn do_turn(cfg: &Config, messages: &mut Vec<Value>) -> Option<String> {
+    clear_interrupt();
+    let mut ui = Ui::new(cfg.show_thinking);
+    let out = run_agent(messages, cfg, &mut ui);
+    if ui.text_on {
+        println!();
+    }
+    out
+}
+
+// ---------- 命令 ----------
+fn save_session(messages: &[Value]) {
+    let _ = fs::create_dir_all(sessions_dir());
+    if let Ok(s) = serde_json::to_string(&messages) {
+        let _ = fs::write(sessions_dir().join("current.json"), s);
+    }
+}
+
+fn cmd_models(cfg: &Config, kw: &str) {
+    let models = match list_models(cfg) {
+        Ok(m) => m,
+        Err(e) => {
+            println!("{}", tc(RED, &format!("获取模型列表失败: {}", e)));
+            return;
+        }
+    };
+    let kw = kw.to_lowercase();
+    let mut rows: Vec<(String, String, String)> = Vec::new();
+    for m in &models {
+        let mid = m["id"].as_str().unwrap_or("").to_string();
+        if !kw.is_empty() && !mid.to_lowercase().contains(&kw) {
+            continue;
+        }
+        let ctx = m["context_length"]
+            .as_i64()
+            .or_else(|| m["context_window"].as_i64());
+        let mut bits: Vec<String> = Vec::new();
+        if let Some(c) = ctx {
+            bits.push(format!("{}k", c / 1000));
+        }
+        if truthy(&m["reasoning"]) {
+            bits.push("think".into());
+        }
+        rows.push((
+            mid,
+            m["display_name"].as_str().unwrap_or("").to_string(),
+            bits.join(" · "),
+        ));
+    }
+    let w = rows.iter().map(|r| wlen(&r.0)).max().unwrap_or(0);
+    for (mid, name, bits) in &rows {
+        let mark = if mid == &cfg.model {
+            tc(GREEN, "●")
+        } else {
+            tc(DIM, "○")
+        };
+        let mut info = tc(DIM, name);
+        if !bits.is_empty() {
+            info.push_str(&tc(DIM, &format!(" · {}", bits)));
+        }
+        println!("  {} {}  {}", mark, pad(mid, w), info);
+    }
+    println!(
+        "{}",
+        tc(
+            DIM,
+            &format!(
+                "共 {}/{} 个 · ● 当前模型 · /model <id> 切换",
+                rows.len(),
+                models.len()
+            )
+        )
+    );
+}
+
+fn cmd_search(q: &str, count: i64) {
+    let res = bing_search(q, count);
+    if let Some(err) = res.first().and_then(|r| r["error"].as_str()) {
+        println!("{}", tc(RED, err));
+        return;
+    }
+    for (i, r) in res.iter().enumerate() {
+        let title = r["title"].as_str().unwrap_or("");
+        let url = r["url"].as_str().unwrap_or("");
+        let snip = r["snippet"].as_str().unwrap_or("");
+        println!(
+            "  {} {}",
+            tc(GREEN, &format!("{:>2}", i + 1)),
+            tc(CYAN, title)
+        );
+        println!("      {}", tc(DIM, url));
+        if !snip.is_empty() {
+            let s: String = snip.chars().take(110).collect();
+            println!("      {}", s);
+        }
+    }
+}
+
+fn cmd_jobs() {
+    let rows = list_tasks();
+    if rows.is_empty() {
+        println!("{}", tc(DIM, "没有后台任务"));
+        return;
+    }
+    let wid = rows.iter().map(|(m, _, _)| wlen(&m.id)).max().unwrap_or(0);
+    let wst = rows.iter().map(|(_, st, _)| wlen(st)).max().unwrap_or(0);
+    for (meta, st, code) in rows {
+        let color = if st == "运行中" {
+            YELLOW
+        } else if st == "完成" {
+            DIM
+        } else {
+            RED
+        };
+        let extra = code.map(|c| format!(" exit={}", c)).unwrap_or_default();
+        println!(
+            "  {}  {}  pid={:<7} {}{}",
+            tc(color, &pad(&st, wst)),
+            tc(DIM, &pad(&meta.id, wid)),
+            meta.pid,
+            meta.cmd.chars().take(56).collect::<String>(),
+            tc(DIM, &extra)
+        );
+    }
+}
+
+fn cmd_logs(tid: &str, n: usize) {
+    let log = tasks_dir().join(format!("{}.log", tid));
+    if !log.exists() {
+        println!("{}", tc(RED, &format!("日志不存在: {}", log.to_string_lossy())));
+        return;
+    }
+    let bytes = fs::read(&log).unwrap_or_default();
+    let text = String::from_utf8_lossy(&bytes);
+    let lines: Vec<&str> = text.lines().collect();
+    let start = lines.len().saturating_sub(n);
+    let out = lines[start..].join("\n");
+    println!("{}", if out.is_empty() { "(空)".to_string() } else { out });
+}
+
+fn cmd_kill(tid: &str) {
+    let Some((meta, _, _)) = find_task(tid) else {
+        println!("{}", tc(RED, "找不到该任务"));
+        return;
+    };
+    let rc = unsafe { libc::kill(-(meta.pid as i32), libc::SIGTERM) };
+    if rc == 0 {
+        println!(
+            "{}",
+            tc(
+                GREEN,
+                &format!("已向任务 {} (进程组 {}) 发送 SIGTERM", meta.id, meta.pid)
+            )
+        );
+    } else {
+        let err = std::io::Error::last_os_error();
+        match err.raw_os_error() {
+            Some(libc::ESRCH) => println!("{}", tc(DIM, "进程已不存在")),
+            Some(libc::EPERM) => println!("{}", tc(RED, "无权限停止该进程")),
+            _ => println!("{}", tc(RED, &format!("发送 SIGTERM 失败: {}", err))),
+        }
+    }
+}
+
+const HELP_TEXT: &str = "命令：
+  /help              本帮助
+  /models [关键词]   列出 magpie 网关可用模型（可按关键词过滤）
+  /model <id>        切换模型（写入 ~/.config/si/config.json 持久保存）
+  /search <关键词>   直接用 bing.com 搜索（不走模型）
+  /think [on|off]    查看上一轮思考过程 / 开关实时显示（显示完自动收起）
+  /jobs              后台任务列表
+  /logs <id> [n]     查看后台任务日志末尾 n 行（默认 40）
+  /kill <id>         停止后台任务
+  /clear             清空当前对话
+  /resume            恢复上次保存的会话
+  /exit              退出
+其余输入会发给模型；单次执行可运行： si '问题'";
+
+fn handle_slash(line: &str, cfg: &mut Config, messages: &mut Vec<Value>) -> bool {
+    let mut parts = line.splitn(2, |c: char| c.is_whitespace());
+    let cmd = parts.next().unwrap_or("").to_lowercase();
+    let rest = parts.next().unwrap_or("").trim();
+    match cmd.as_str() {
+        "/exit" | "/quit" | "/q" => return true,
+        "/help" => {
+            let lines: Vec<String> = HELP_TEXT.lines().map(|s| s.to_string()).collect();
+            println!("{}", box_str(&lines, DIM));
+        }
+        "/models" => cmd_models(cfg, rest),
+        "/model" => {
+            if !rest.is_empty() {
+                cfg.model = rest.to_string();
+                save_cfg(cfg);
+                println!("{}", tc(GREEN, &format!("模型已切换并保存: {}", rest)));
+            } else {
+                println!("当前模型: {}（/model <id> 切换）", cfg.model);
+            }
+        }
+        "/search" => {
+            if rest.is_empty() {
+                println!("用法: /search <关键词>");
+            } else {
+                cmd_search(rest, 8);
+            }
+        }
+        "/think" => match rest.to_lowercase().as_str() {
+            "on" | "off" => {
+                cfg.show_thinking = rest.eq_ignore_ascii_case("on");
+                save_cfg(cfg);
+                println!(
+                    "{}",
+                    tc(
+                        GREEN,
+                        &format!(
+                            "思考过程实时显示: {}（显示完自动收起）",
+                            if cfg.show_thinking { "开" } else { "关" }
+                        )
+                    )
+                );
+            }
+            _ => {
+                let last = think_log().lock().unwrap().clone();
+                if !last.is_empty() {
+                    let txt = last.trim();
+                    let shown = if char_len(txt) > 8000 {
+                        let c: Vec<char> = txt.chars().collect();
+                        format!(
+                            "{}\n…[中间省略]…\n{}",
+                            c[..4000].iter().collect::<String>(),
+                            c[c.len() - 4000..].iter().collect::<String>()
+                        )
+                    } else {
+                        txt.to_string()
+                    };
+                    println!("{}", tc(DIM, &shown));
+                } else {
+                    println!("{}", tc(DIM, "暂无思考记录 · /think on|off 开关实时显示"));
+                }
+            }
+        },
+        "/jobs" => cmd_jobs(),
+        "/logs" => {
+            let p: Vec<&str> = rest.split_whitespace().collect();
+            if p.is_empty() {
+                println!("用法: /logs <id> [行数]");
+            } else {
+                let n = p
+                    .get(1)
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or(40);
+                cmd_logs(p[0], n);
+            }
+        }
+        "/kill" => {
+            if rest.is_empty() {
+                println!("用法: /kill <id>");
+            } else {
+                cmd_kill(rest);
+            }
+        }
+        "/clear" => {
+            messages.clear();
+            messages.push(system_msg());
+            println!("{}", tc(DIM, "已清空对话"));
+        }
+        "/resume" => match fs::read_to_string(sessions_dir().join("current.json"))
+            .ok()
+            .and_then(|t| serde_json::from_str::<Vec<Value>>(&t).ok())
+        {
+            Some(data) => {
+                let turns = data.iter().filter(|m| m["role"] == "user").count();
+                *messages = data;
+                println!("{}", tc(DIM, &format!("已恢复上次会话（{} 轮）", turns)));
+            }
+            None => println!("{}", tc(RED, "没有可恢复的会话")),
+        },
+        _ => println!("未知命令，/help 查看帮助"),
+    }
+    false
+}
+
+// ---------- REPL ----------
+fn repl(cfg: &mut Config, mut messages: Vec<Value>) {
+    banner(cfg);
+    let tty = is_tty(libc::STDIN_FILENO);
+    if tty {
+        match rustyline::DefaultEditor::new() {
+            Ok(mut rl) => {
+                let prompt = format!("\x1b[36m你 ❯ \x1b[0m");
+                loop {
+                    match rl.readline(&prompt) {
+                        Ok(line) => {
+                            let line = line.trim().to_string();
+                            if line.is_empty() {
+                                continue;
+                            }
+                            if line.starts_with('/') {
+                                if handle_slash(&line, cfg, &mut messages) {
+                                    break;
+                                }
+                                continue;
+                            }
+                            messages.push(json!({"role": "user", "content": line}));
+                            do_turn(cfg, &mut messages);
+                            save_session(&messages);
+                        }
+                        Err(rustyline::error::ReadlineError::Interrupted) => {
+                            println!();
+                            continue;
+                        }
+                        Err(rustyline::error::ReadlineError::Eof) => {
+                            println!();
+                            break;
+                        }
+                        Err(e) => {
+                            println!("{}", tc(RED, &format!("读取输入失败: {}", e)));
+                            break;
+                        }
+                    }
+                }
+                drop(rl);
+            }
+            Err(e) => {
+                println!("{}", tc(RED, &format!("初始化行编辑器失败: {}", e)));
+                return;
+            }
+        }
+    } else {
+        let stdin = std::io::stdin();
+        let mut reader = BufReader::new(stdin.lock());
+        loop {
+            print!("你 ❯ ");
+            let _ = std::io::stdout().flush();
+            let mut line = String::new();
+            match reader.read_line(&mut line) {
+                Ok(0) => {
+                    println!();
+                    break;
+                }
+                Ok(_) => {}
+                Err(_) => {
+                    println!();
+                    break;
+                }
+            }
+            let line = line.trim().to_string();
+            if line.is_empty() {
+                continue;
+            }
+            if line.starts_with('/') {
+                if handle_slash(&line, cfg, &mut messages) {
+                    break;
+                }
+                continue;
+            }
+            messages.push(json!({"role": "user", "content": line}));
+            do_turn(cfg, &mut messages);
+            save_session(&messages);
+        }
+    }
+    let turns = messages.iter().filter(|m| m["role"] == "user").count();
+    save_session(&messages);
+    println!("{}", tc(DIM, &format!("已保存 {} 轮对话 · si -c 可继续", turns)));
+}
+
+// ---------- 入口 ----------
+const USAGE: &str = "usage: si [-h] [-c] [-m MODEL] [--base-url BASE_URL] [--models] [--jobs]
+              [--logs ID] [--kill ID] [prompt]
+
+si — 终端 agent（工具: bash + bing 搜索 + 文件读写，支持后台任务，模型经 magpie 接入）";
+
+fn main() {
+    setup_signals();
+    let args: Vec<String> = env::args().skip(1).collect();
+    let mut prompt: Option<String> = None;
+    let mut cont = false;
+    let mut model: Option<String> = None;
+    let mut base_url: Option<String> = None;
+    let mut models_flag = false;
+    let mut jobs_flag = false;
+    let mut logs: Option<String> = None;
+    let mut kill: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
+        match a.as_str() {
+            "-h" | "--help" => {
+                println!("{}", USAGE);
+                return;
+            }
+            "-c" | "--continue" => cont = true,
+            "-m" | "--model" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("error: argument -m/--model: expected one argument");
+                    std::process::exit(2);
+                }
+                model = Some(args[i].clone());
+            }
+            "--base-url" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("error: argument --base-url: expected one argument");
+                    std::process::exit(2);
+                }
+                base_url = Some(args[i].clone());
+            }
+            "--models" => models_flag = true,
+            "--jobs" => jobs_flag = true,
+            "--logs" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("error: argument --logs: expected one argument");
+                    std::process::exit(2);
+                }
+                logs = Some(args[i].clone());
+            }
+            "--kill" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("error: argument --kill: expected one argument");
+                    std::process::exit(2);
+                }
+                kill = Some(args[i].clone());
+            }
+            _ if a.starts_with('-') => {
+                eprintln!("usage: si [-h] ...\nsi: error: unrecognized arguments: {}", a);
+                std::process::exit(2);
+            }
+            _ => {
+                if prompt.is_none() {
+                    prompt = Some(a.clone());
+                } else {
+                    eprintln!("usage: si [-h] ...\nsi: error: unrecognized arguments: {}", a);
+                    std::process::exit(2);
+                }
+            }
+        }
+        i += 1;
+    }
+    let mut cfg = load_cfg();
+    if let Some(m) = model {
+        cfg.model = m;
+    }
+    if let Some(b) = base_url {
+        cfg.base_url = b;
+    }
+    if models_flag {
+        cmd_models(&cfg, "");
+        return;
+    }
+    if jobs_flag {
+        cmd_jobs();
+        return;
+    }
+    if let Some(id) = logs {
+        cmd_logs(&id, 40);
+        return;
+    }
+    if let Some(id) = kill {
+        cmd_kill(&id);
+        return;
+    }
+    if cont {
+        let messages = fs::read_to_string(sessions_dir().join("current.json"))
+            .ok()
+            .and_then(|t| serde_json::from_str::<Vec<Value>>(&t).ok());
+        let messages = match messages {
+            Some(m) => {
+                println!("{}", tc(DIM, "已恢复上次会话"));
+                m
+            }
+            None => vec![system_msg()],
+        };
+        repl(&mut cfg, messages);
+        return;
+    }
+    if let Some(p) = prompt {
+        let mut messages = vec![
+            system_msg(),
+            json!({"role": "user", "content": p}),
+        ];
+        do_turn(&cfg, &mut messages);
+        // 单次模式不覆盖可恢复会话（current.json），单独存档
+        let _ = fs::create_dir_all(sessions_dir());
+        let fnm = format!("oneshot-{}.json", now_fmt("%Y%m%d-%H%M%S"));
+        if let Ok(s) = serde_json::to_string(&messages) {
+            let _ = fs::write(sessions_dir().join(fnm), s);
+        }
+        return;
+    }
+    repl(&mut cfg, vec![system_msg()]);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accum_args_incremental_and_full() {
+        assert_eq!(accum_args("", "{\"a\""), "{\"a\"");
+        assert_eq!(accum_args("{\"a\"", ":1}"), "{\"a\":1}");
+        // 全量重发且已完整：替换而非拼接
+        assert_eq!(accum_args("{\"a\"", "{\"a\":1}"), "{\"a\":1}");
+        // 相同内容重复推送
+        assert_eq!(accum_args("{\"a\":1}", "{\"a\":1}"), "{\"a\":1}");
+    }
+
+    #[test]
+    fn rss_tags_entities() {
+        let xml = "<item><title>A &amp; B</title><link>https://x.y/?a=1&amp;b=2</link><description>&lt;p&gt;hi&lt;/p&gt;</description></item>";
+        let items = xml_items(xml);
+        assert_eq!(items.len(), 1);
+        let t = tag_text(&items[0], "title").unwrap();
+        assert_eq!(t, "A & B");
+        let d = tag_text(&items[0], "description").unwrap();
+        assert_eq!(strip_tags(&d), "hi");
+        assert_eq!(unescape("&#x4e2d;&#25991;"), "中文");
+    }
+
+    #[test]
+    fn path_expansion_and_trunc() {
+        let s = expand_path("~");
+        assert_eq!(s, normalize_abs(home()));
+        let t = expand_path("foo/../bar");
+        assert!(t.ends_with("bar"));
+        assert_eq!(trunc_out("abcdef", 4), "ab\n…[输出过长，中间省略 2 字符]…\nef");
+        assert_eq!(headtail("abcdef", 4), "ab\n…[中间省略 2 字符]…\nef");
+        assert_eq!(headtail("字符串字符串", 4), "字符\n…[中间省略 2 字符]…\n符串");
+    }
+
+    #[test]
+    fn file_tools_roundtrip() {
+        let dir = env::temp_dir().join(format!("si-test-{}", random_hex2()));
+        fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("a.txt");
+        let p = f.to_string_lossy().to_string();
+        let w = write_file_tool(&p, "hello\nworld\n");
+        assert!(w.starts_with('✓'));
+        assert!(f.exists());
+        let r = read_file_tool(&p, 1, None);
+        assert!(r.contains("1\thello") && r.contains("2\tworld"));
+        let e = edit_file_tool(&p, "world", "rust", false);
+        assert!(e.contains("已替换 1 处"));
+        assert_eq!(fs::read_to_string(&f).unwrap(), "hello\nrust\n");
+        assert!(f.with_file_name("a.txt.si-bak").exists());
+        assert!(edit_file_tool(&p, "nope", "x", false).starts_with("错误"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
