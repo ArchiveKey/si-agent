@@ -1516,8 +1516,6 @@ impl Ui {
 }
 
 // ---------- agent 循环 ----------
-const MAX_ROUNDS: usize = 30;
-
 fn run_agent(messages: &mut Vec<Value>, cfg: &Config, ui: &mut Ui) -> Option<String> {
     let res = run_agent_inner(messages, cfg, ui);
     ui.done();
@@ -1525,7 +1523,7 @@ fn run_agent(messages: &mut Vec<Value>, cfg: &Config, ui: &mut Ui) -> Option<Str
 }
 
 fn run_agent_inner(messages: &mut Vec<Value>, cfg: &Config, ui: &mut Ui) -> Option<String> {
-    for _ in 0..MAX_ROUNDS {
+    loop {
         prune(messages);
         ui.round();
         let res = chat(cfg, messages, ui);
@@ -1589,8 +1587,6 @@ fn run_agent_inner(messages: &mut Vec<Value>, cfg: &Config, ui: &mut Ui) -> Opti
         messages.push(msg);
         return text;
     }
-    println!("{}", tc(YELLOW, "已达最大工具轮次，停止本轮"));
-    None
 }
 
 fn do_turn(cfg: &Config, messages: &mut Vec<Value>) -> Option<String> {
