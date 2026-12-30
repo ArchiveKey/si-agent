@@ -1,6 +1,15 @@
 // si — 终端 agent：工具有 bash、bing.com 搜索和文件读写，支持后台任务。
 // 模型经本机 magpie 网关（OpenAI 兼容）接入。
+use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+use crossterm::terminal::{disable_raw_mode, enable_raw_mode, Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen};
+use crossterm::style::{Attribute, Print, SetAttribute};
+use crossterm::{cursor, execute, queue};
 use regex::Regex;
+use rustyline::completion::{Completer, Pair};
+use rustyline::highlight::Highlighter;
+use rustyline::hint::Hinter;
+use rustyline::validate::Validator;
+use rustyline::{Helper, Context};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::env;
@@ -1607,6 +1616,47 @@ fn save_session(messages: &[Value]) {
     }
 }
 
+fn model_cache() -> &'static Mutex<Vec<String>> {
+    static CACHE: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn update_model_cache(models: &[Value]) {
+    *model_cache().lock().unwrap() = models
+        .iter()
+        .filter_map(|m| m["id"].as_str().map(|s| s.to_string()))
+        .collect();
+}
+
+struct ModelRow {
+    id: String,
+    name: String,
+    bits: String,
+}
+
+fn model_rows(models: &[Value]) -> Vec<ModelRow> {
+    models
+        .iter()
+        .map(|m| {
+            let ctx = m["context_length"]
+                .as_i64()
+                .or_else(|| m["context_window"].as_i64());
+            let mut bits: Vec<String> = Vec::new();
+            if let Some(c) = ctx {
+                bits.push(format!("{}k", c / 1000));
+            }
+            if truthy(&m["reasoning"]) {
+                bits.push("think".into());
+            }
+            ModelRow {
+                id: m["id"].as_str().unwrap_or("").to_string(),
+                name: m["display_name"].as_str().unwrap_or("").to_string(),
+                bits: bits.join(" · "),
+            }
+        })
+        .collect()
+}
+
 fn cmd_models(cfg: &Config, kw: &str) {
     let models = match list_models(cfg) {
         Ok(m) => m,
@@ -1615,6 +1665,7 @@ fn cmd_models(cfg: &Config, kw: &str) {
             return;
         }
     };
+    update_model_cache(&models);
     let kw = kw.to_lowercase();
     let mut rows: Vec<(String, String, String)> = Vec::new();
     for m in &models {
@@ -1753,10 +1804,229 @@ fn cmd_kill(tid: &str) {
     }
 }
 
+const SLASH_COMMANDS: &[&str] = &[
+    "/help", "/models", "/model", "/search", "/think", "/jobs", "/logs", "/kill", "/clear",
+    "/resume", "/exit", "/quit", "/q",
+];
+
+struct SiHelper;
+
+impl Completer for SiHelper {
+    type Candidate = Pair;
+
+    fn complete(&self, line: &str, pos: usize, _ctx: &Context<'_>) -> rustyline::Result<(usize, Vec<Pair>)> {
+        let before = &line[..pos.min(line.len())];
+        if !before.starts_with('/') {
+            return Ok((0, Vec::new()));
+        }
+        let word_start = before
+            .rfind(char::is_whitespace)
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        let prefix = &before[word_start..];
+        let mut out: Vec<Pair> = Vec::new();
+        if word_start == 0 {
+            for c in SLASH_COMMANDS {
+                if c.starts_with(prefix) {
+                    out.push(Pair {
+                        display: c.to_string(),
+                        replacement: c.to_string(),
+                    });
+                }
+            }
+        } else {
+            let cmd = before.split_whitespace().next().unwrap_or("");
+            let candidates: Vec<String> = match cmd {
+                "/think" => vec!["on".into(), "off".into()],
+                "/model" => model_cache().lock().unwrap().clone(),
+                "/logs" => list_tasks().into_iter().map(|(m, _, _)| m.id).collect(),
+                _ => Vec::new(),
+            };
+            for c in candidates {
+                if c.starts_with(prefix) {
+                    out.push(Pair {
+                        display: c.clone(),
+                        replacement: c,
+                    });
+                }
+            }
+        }
+        Ok((word_start, out))
+    }
+}
+
+impl Validator for SiHelper {}
+impl Highlighter for SiHelper {}
+impl Hinter for SiHelper {
+    type Hint = String;
+}
+impl Helper for SiHelper {}
+
+struct AltScreen;
+
+impl AltScreen {
+    fn enter() -> std::io::Result<Self> {
+        enable_raw_mode()?;
+        execute!(std::io::stdout(), EnterAlternateScreen, cursor::Hide)?;
+        Ok(AltScreen)
+    }
+}
+
+impl Drop for AltScreen {
+    fn drop(&mut self) {
+        let _ = execute!(std::io::stdout(), cursor::Show, LeaveAlternateScreen);
+        let _ = disable_raw_mode();
+    }
+}
+
+fn model_matches(r: &ModelRow, terms: &[String]) -> bool {
+    let hay = format!("{} {} {}", r.id, r.name, r.bits).to_lowercase();
+    terms.iter().all(|t| hay.contains(t))
+}
+
+fn pick_model(cfg: &mut Config) -> bool {
+    let models = match list_models(cfg) {
+        Ok(m) => m,
+        Err(e) => {
+            println!("{}", tc(RED, &format!("获取模型列表失败: {}", e)));
+            return false;
+        }
+    };
+    update_model_cache(&models);
+    let rows = model_rows(&models);
+    if rows.is_empty() {
+    println!("{}", tc(DIM, "网关没有可用模型"));
+    return false;
+    }
+    let mut out = std::io::stdout();
+    let _alt = match AltScreen::enter() {
+        Ok(g) => g,
+        Err(e) => {
+            println!("{}", tc(RED, &format!("无法进入交互模式: {}", e)));
+            return false;
+        }
+    };
+    let idw = rows.iter().map(|r| wlen(&r.id)).max().unwrap_or(0).min(40);
+    let mut query = String::new();
+    let mut sel = rows.iter().position(|r| r.id == cfg.model).unwrap_or(0);
+    let mut result: Option<String> = None;
+    loop {
+        let terms: Vec<String> = query
+            .to_lowercase()
+            .split_whitespace()
+            .map(|s| s.to_string())
+            .collect();
+        let filtered: Vec<usize> = (0..rows.len())
+            .filter(|&i| model_matches(&rows[i], &terms))
+            .collect();
+        if sel >= filtered.len() {
+            sel = filtered.len().saturating_sub(1);
+        }
+        let (cols, term_rows) = crossterm::terminal::size().unwrap_or((80, 24));
+        let height = (term_rows as usize).saturating_sub(5).max(1);
+        let start = if sel >= height { sel + 1 - height } else { 0 };
+        let _ = queue!(out, cursor::MoveTo(0, 0), Clear(ClearType::All));
+        let _ = queue!(
+            out,
+            Print(tc(CYAN, "选择模型 · 输入搜索 · ↑↓ 移动 · Enter 确认 · Esc 取消"))
+        );
+        let _ = queue!(
+            out,
+            cursor::MoveTo(0, 1),
+            Clear(ClearType::CurrentLine),
+            Print(format!("搜索 ❯ {}", query))
+        );
+        let mut y = 2u16;
+        if filtered.is_empty() {
+            let _ = queue!(
+                out,
+                cursor::MoveTo(0, y),
+                Clear(ClearType::CurrentLine),
+                Print(tc(DIM, "  (无匹配模型)"))
+            );
+            y += 1;
+        }
+        for (pos, &idx) in filtered.iter().enumerate().skip(start).take(height) {
+            let r = &rows[idx];
+            let marker = if r.id == cfg.model { "●" } else { "○" };
+            let mut line = format!("{} {}  {}", marker, pad(&r.id, idw), r.name);
+            if !r.bits.is_empty() {
+                line.push_str(" · ");
+                line.push_str(&r.bits);
+            }
+            let line: String = line.chars().take(cols.saturating_sub(1) as usize).collect();
+            let _ = queue!(out, cursor::MoveTo(0, y), Clear(ClearType::CurrentLine));
+            if pos == sel {
+                let _ = queue!(out, SetAttribute(Attribute::Reverse), Print(format!(" {}", line)), SetAttribute(Attribute::Reset));
+            } else {
+                let _ = queue!(out, Print(format!(" {}", line)));
+            }
+            y += 1;
+        }
+        let _ = queue!(
+            out,
+            cursor::MoveTo(0, term_rows.saturating_sub(1)),
+            Clear(ClearType::CurrentLine),
+            Print(tc(
+                DIM,
+                &format!("{}/{} 个 · 当前 {}", filtered.len(), rows.len(), cfg.model)
+            ))
+        );
+        let _ = out.flush();
+        match event::read() {
+            Ok(Event::Key(k)) if k.kind == KeyEventKind::Press || k.kind == KeyEventKind::Repeat => {
+                match k.code {
+                    KeyCode::Esc => break,
+                    KeyCode::Enter => {
+                        if let Some(&i) = filtered.get(sel) {
+                            result = Some(rows[i].id.clone());
+                        }
+                        break;
+                    }
+                    KeyCode::Up => {
+                        if !filtered.is_empty() {
+                            sel = if sel == 0 { filtered.len() - 1 } else { sel - 1 };
+                        }
+                    }
+                    KeyCode::Down => {
+                        if !filtered.is_empty() {
+                            sel = (sel + 1) % filtered.len();
+                        }
+                    }
+                    KeyCode::Backspace => {
+                        query.pop();
+                        sel = 0;
+                    }
+                    KeyCode::Char('u') if k.modifiers.contains(KeyModifiers::CONTROL) => {
+                        query.clear();
+                        sel = 0;
+                    }
+                    KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => break,
+                    KeyCode::Char(c) if !k.modifiers.contains(KeyModifiers::CONTROL) => {
+                        query.push(c);
+                        sel = 0;
+                    }
+                    _ => {}
+                }
+            }
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+    drop(_alt);
+    if let Some(id) = result {
+        cfg.model = id.clone();
+        save_cfg(cfg);
+        println!("{}", tc(GREEN, &format!("模型已切换并保存: {}", id)));
+        return true;
+    }
+    false
+}
+
 const HELP_TEXT: &str = "命令：
   /help              本帮助
   /models [关键词]   列出 magpie 网关可用模型（可按关键词过滤）
-  /model <id>        切换模型（写入 ~/.config/si/config.json 持久保存）
+  /model [id]        切换模型；不带参数打开带搜索的交互式选择列表（持久保存）
   /search <关键词>   直接用 bing.com 搜索（不走模型）
   /think [on|off]    查看上一轮思考过程 / 开关实时显示（显示完自动收起）
   /jobs              后台任务列表
@@ -1783,6 +2053,8 @@ fn handle_slash(line: &str, cfg: &mut Config, messages: &mut Vec<Value>) -> bool
                 cfg.model = rest.to_string();
                 save_cfg(cfg);
                 println!("{}", tc(GREEN, &format!("模型已切换并保存: {}", rest)));
+            } else if is_tty(libc::STDIN_FILENO) {
+                pick_model(cfg);
             } else {
                 println!("当前模型: {}（/model <id> 切换）", cfg.model);
             }
@@ -1875,8 +2147,9 @@ fn repl(cfg: &mut Config, mut messages: Vec<Value>) {
     banner(cfg);
     let tty = is_tty(libc::STDIN_FILENO);
     if tty {
-        match rustyline::DefaultEditor::new() {
+        match rustyline::Editor::<SiHelper, rustyline::history::DefaultHistory>::new() {
             Ok(mut rl) => {
+                rl.set_helper(Some(SiHelper));
                 let prompt = format!("\x1b[36m你 ❯ \x1b[0m");
                 loop {
                     match rl.readline(&prompt) {
@@ -2137,5 +2410,29 @@ mod tests {
         assert!(f.with_file_name("a.txt.si-bak").exists());
         assert!(edit_file_tool(&p, "nope", "x", false).starts_with("错误"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn slash_completion_and_model_filter() {
+        let helper = SiHelper;
+        let hist = rustyline::history::MemHistory::new();
+        let ctx = Context::new(&hist);
+        let (start, cands) = helper.complete("/mo", 3, &ctx).unwrap();
+        assert_eq!(start, 0);
+        let repls: Vec<String> = cands.into_iter().map(|c| c.replacement).collect();
+        assert!(repls.contains(&"/models".to_string()));
+        assert!(repls.contains(&"/model".to_string()));
+        let (start, cands) = helper.complete("/think ", 7, &ctx).unwrap();
+        assert_eq!(start, 7);
+        assert_eq!(cands.len(), 2);
+        let (_, cands) = helper.complete("hello", 5, &ctx).unwrap();
+        assert!(cands.is_empty());
+        let row = ModelRow {
+            id: "auto/qwen3.8-flash".into(),
+            name: "Qwen3.8 Flash".into(),
+            bits: "1000k · think".into(),
+        };
+        assert!(model_matches(&row, &["qwen".into(), "think".into()]));
+        assert!(!model_matches(&row, &["claude".into()]));
     }
 }
