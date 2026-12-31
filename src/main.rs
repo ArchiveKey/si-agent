@@ -702,23 +702,40 @@ fn headtail(s: &str, limit: usize) -> String {
     trunc_mid(s, limit, |n| format!("\n…[中间省略 {} 字符]…\n", n))
 }
 
-const CTX_BUDGET: usize = 120000;
-
 fn char_len(s: &str) -> usize {
     s.chars().count()
 }
 
-fn value_content_len(v: &Value) -> usize {
+fn message_tokens(v: &Value) -> f64 {
+    let mut t = 0.0;
     match &v["content"] {
-        Value::String(s) => char_len(s),
-        Value::Null => 0,
-        _ => char_len(&v["content"].to_string()),
+        Value::String(s) => t += est_tokens(s),
+        Value::Null => {}
+        other => t += est_tokens(&other.to_string()),
     }
+    if let Some(tcs) = v["tool_calls"].as_array() {
+        for tc in tcs {
+            if let Some(n) = tc["function"]["name"].as_str() {
+                t += est_tokens(n);
+            }
+            if let Some(a) = tc["function"]["arguments"].as_str() {
+                t += est_tokens(a);
+            }
+        }
+    }
+    if let Some(r) = v["reasoning_content"].as_str() {
+        t += est_tokens(r);
+    }
+    t
+}
+
+fn est_messages_tokens(messages: &[Value]) -> f64 {
+    messages.iter().map(message_tokens).sum()
 }
 
 fn prune(messages: &mut Vec<Value>) {
-    let size = |m: &Vec<Value>| -> usize { m.iter().map(value_content_len).sum() };
-    if size(messages) <= CTX_BUDGET {
+    let budget = ctx_limit_tokens() * 0.5;
+    if est_messages_tokens(messages) <= budget {
         return;
     }
     let tool_idx: Vec<usize> = messages
@@ -730,7 +747,7 @@ fn prune(messages: &mut Vec<Value>) {
     let keep_start = tool_idx.len().saturating_sub(4);
     let keep: Vec<usize> = tool_idx[keep_start..].to_vec();
     for i in tool_idx {
-        if size(messages) <= CTX_BUDGET {
+        if est_messages_tokens(messages) <= budget {
             break;
         }
         if keep.contains(&i) {
@@ -738,6 +755,109 @@ fn prune(messages: &mut Vec<Value>) {
         }
         messages[i]["content"] = json!("(早期工具输出已裁剪以节省上下文)");
     }
+}
+
+const COMPACT_KEEP_TURNS: usize = 3;
+const SUMMARY_MARK: &str = "\n\n【历史对话摘要（自动压缩）】\n";
+
+fn head_chars(s: &str, n: usize) -> String {
+    let mut out: String = s.chars().take(n).collect();
+    if s.chars().count() > n {
+        out.push('…');
+    }
+    out
+}
+
+/// 把最早若干轮对话压缩成一段摘要合并进 system 消息，保留最近 COMPACT_KEEP_TURNS 轮。
+fn compact_messages(messages: &mut Vec<Value>) -> bool {
+    let user_idx: Vec<usize> = messages
+        .iter()
+        .enumerate()
+        .filter(|(i, m)| *i > 0 && m["role"] == "user")
+        .map(|(i, _)| i)
+        .collect();
+    if user_idx.len() <= COMPACT_KEEP_TURNS {
+        return false;
+    }
+    let cut = user_idx[user_idx.len() - COMPACT_KEEP_TURNS];
+    if cut <= 1 {
+        return false;
+    }
+    let mut lines: Vec<String> = Vec::new();
+    for m in &messages[1..cut] {
+        let role = m["role"].as_str().unwrap_or("");
+        let content = m["content"].as_str().unwrap_or("").trim();
+        match role {
+            "user" => lines.push(format!("用户: {}", head_chars(content, 200))),
+            "assistant" => {
+                if !content.is_empty() {
+                    lines.push(format!("助手: {}", head_chars(content, 200)));
+                }
+                if let Some(calls) = m["tool_calls"].as_array() {
+                    for tc in calls {
+                        let name = tc["function"]["name"].as_str().unwrap_or("");
+                        let args = tc["function"]["arguments"].as_str().unwrap_or("");
+                        lines.push(format!("调用工具 {}（{}）", name, head_chars(args, 120)));
+                    }
+                }
+            }
+            "tool" => {
+                if !content.is_empty() {
+                    lines.push(format!("工具结果: {}", head_chars(content, 120)));
+                }
+            }
+            _ => {}
+        }
+    }
+    let summary = trunc_mid(&lines.join("\n"), 4000, |n| {
+        format!("\n…[摘要省略 {} 字符]…\n", n)
+    });
+    let sys_content = messages[0]["content"].as_str().unwrap_or("").to_string();
+    let base = sys_content
+        .split(SUMMARY_MARK)
+        .next()
+        .unwrap_or(&sys_content)
+        .to_string();
+    let old_summary = sys_content.split(SUMMARY_MARK).nth(1).map(|s| s.to_string());
+    let combined = match old_summary {
+        Some(old) => format!(
+            "{}\n\n{}",
+            trunc_mid(&old, 1000, |n| format!("\n…[省略 {} 字符]…\n", n)),
+            summary
+        ),
+        None => summary,
+    };
+    let combined = trunc_mid(&combined, 4000, |n| {
+        format!("\n…[摘要省略 {} 字符]…\n", n)
+    });
+    // shortcut: 摘要为规则式截断，不是模型生成的语义总结；需要更高质量摘要时改为调用模型
+    messages[0]["content"] = json!(format!("{}{}{}", base, SUMMARY_MARK, combined));
+    messages.drain(1..cut);
+    true
+}
+
+fn auto_compact(messages: &mut Vec<Value>) {
+    let limit = ctx_limit_tokens();
+    let used = est_messages_tokens(messages);
+    if used > limit * 0.7 {
+        let compacted = compact_messages(messages);
+        if compacted {
+            println!(
+                "{}",
+                tc(
+                    YELLOW,
+                    &format!(
+                        "  ⚠ 上下文已自动压缩（{:.1}k → {:.1}k tokens，保留最近 {} 轮）",
+                        used / 1000.0,
+                        est_messages_tokens(messages) / 1000.0,
+                        COMPACT_KEEP_TURNS
+                    )
+                )
+            );
+        }
+    }
+    prune(messages);
+    update_ctx_usage(messages);
 }
 
 static SESSION_CWD: OnceLock<RwLock<PathBuf>> = OnceLock::new();
@@ -1447,12 +1567,209 @@ struct Ui {
     meter_start: Option<Instant>,
     meter_tokens: f64,
     last_bar_draw: Option<Instant>,
-    bar_visible: bool,
 }
 
 /// 粗略 token 估算：ASCII 4 字符 ≈ 1 token，非 ASCII（中文等）1 字符 ≈ 1 token。
 fn est_tokens(s: &str) -> f64 {
     s.chars().map(|c| if c.is_ascii() { 0.25 } else { 1.0 }).sum()
+}
+
+// ---------- 顶部固定菜单 / 上下文状态 ----------
+const MENU_ROWS: usize = 5;
+
+#[derive(Clone)]
+struct MenuState {
+    model: String,
+    gateway: String,
+    tps: f64,
+    tokens: f64,
+    elapsed: f64,
+}
+
+fn menu_state() -> &'static Mutex<MenuState> {
+    static MS: OnceLock<Mutex<MenuState>> = OnceLock::new();
+    MS.get_or_init(|| {
+        Mutex::new(MenuState {
+            model: String::new(),
+            gateway: String::new(),
+            tps: 0.0,
+            tokens: 0.0,
+            elapsed: 0.0,
+        })
+    })
+}
+
+fn menu_init(cfg: &Config) {
+    let mut ms = menu_state().lock().unwrap();
+    ms.model = cfg.model.clone();
+    ms.gateway = cfg.base_url.clone();
+}
+
+fn menu_enabled() -> &'static AtomicBool {
+    static EN: OnceLock<AtomicBool> = OnceLock::new();
+    EN.get_or_init(|| AtomicBool::new(false))
+}
+
+fn ctx_state() -> &'static Mutex<(f64, f64)> {
+    static CS: OnceLock<Mutex<(f64, f64)>> = OnceLock::new();
+    CS.get_or_init(|| Mutex::new((0.0, 128000.0)))
+}
+
+fn ctx_limit_tokens() -> f64 {
+    let (_, limit) = *ctx_state().lock().unwrap();
+    if limit <= 0.0 { 128000.0 } else { limit }
+}
+
+fn set_ctx_limit(limit: f64) {
+    if limit > 0.0 {
+        ctx_state().lock().unwrap().1 = limit;
+        draw_menu();
+    }
+}
+
+fn apply_ctx_limit(models: &[Value], model: &str) {
+    let base = model.rsplit('/').next().unwrap_or(model);
+    let ctx = models
+        .iter()
+        .find(|m| m["id"].as_str() == Some(model))
+        .or_else(|| {
+            models.iter().find(|m| {
+                m["id"]
+                    .as_str()
+                    .map(|id| id == base || id.ends_with(base))
+                    .unwrap_or(false)
+            })
+        })
+        .and_then(|m| {
+            m["context_length"]
+                .as_i64()
+                .or_else(|| m["context_window"].as_i64())
+        });
+    if let Some(c) = ctx {
+        set_ctx_limit(c as f64);
+    }
+}
+
+fn update_ctx_usage(messages: &[Value]) {
+    ctx_state().lock().unwrap().0 = est_messages_tokens(messages);
+    draw_menu();
+}
+
+fn fit_plain(s: &str, cols: usize) -> String {
+    use unicode_width::UnicodeWidthChar;
+    let mut w = 0usize;
+    let mut out = String::new();
+    for ch in s.chars() {
+        let cw = UnicodeWidthChar::width(ch).unwrap_or(0);
+        if w + cw > cols.saturating_sub(1) {
+            out.push('…');
+            break;
+        }
+        out.push(ch);
+        w += cw;
+    }
+    out
+}
+
+/// 在终端顶部固定区域绘制菜单，不影响下方滚动输出。
+fn draw_menu() {
+    if !menu_enabled().load(Ordering::Relaxed) || !is_tty(libc::STDOUT_FILENO) {
+        return;
+    }
+    let (cols, _) = term_size();
+    let ms = menu_state().lock().unwrap().clone();
+    let (used, limit) = *ctx_state().lock().unwrap();
+    let items = todos().lock().unwrap().clone();
+
+    let line1 = tc(CYAN, &fit_plain(
+        &format!("⚡ si · 模型 {} · 网关 {}", ms.model, ms.gateway),
+        cols,
+    ));
+    let line2 = tc(DIM, &fit_plain(
+        &format!("⚡ {:.1} tok/s · {:.0} tok · {:.1}s", ms.tps, ms.tokens, ms.elapsed),
+        cols,
+    ));
+    let frac = if limit > 0.0 { (used / limit).clamp(0.0, 1.0) } else { 0.0 };
+    let filled = (frac * 16.0).round() as usize;
+    let bar = format!("{}{}", "█".repeat(filled), "░".repeat(16 - filled));
+    let ctx_color = if frac >= 0.8 { RED } else if frac >= 0.5 { YELLOW } else { GREEN };
+    let line3 = format!(
+        "{} {}",
+        tc(DIM, "上下文"),
+        tc(
+            ctx_color,
+            &fit_plain(
+                &format!(
+                    "{} {:.1}k/{:.0}k {:.1}%",
+                    bar,
+                    used / 1000.0,
+                    limit / 1000.0,
+                    frac * 100.0
+                ),
+                cols
+            )
+        )
+    );
+    let line4 = if items.is_empty() {
+        tc(DIM, &fit_plain("待办 空（多步骤任务时 AI 自动列出）", cols))
+    } else {
+        let done = items.iter().filter(|(_, st)| st == "completed").count();
+        let marks: Vec<String> = items
+            .iter()
+            .map(|(c, st)| {
+                let m = match st.as_str() {
+                    "completed" => "✓",
+                    "in_progress" => "▶",
+                    _ => "○",
+                };
+                format!("{} {}", m, c)
+            })
+            .collect();
+        let text = format!("待办 {}/{} · {}", done, items.len(), marks.join("  "));
+        let color = if done == items.len() { GREEN } else { YELLOW };
+        tc(color, &fit_plain(&text, cols))
+    };
+    let line5 = tc(DIM, &"─".repeat(cols.max(1)));
+
+    let lines = [line1, line2, line3, line4, line5];
+    let mut out = std::io::stdout();
+    let _ = write!(out, "\x1b7");
+    for (i, l) in lines.iter().enumerate() {
+        let _ = write!(out, "\x1b[{};1H\x1b[2K{}", i + 1, l);
+    }
+    let _ = write!(out, "\x1b8");
+    let _ = out.flush();
+}
+
+/// 进入固定菜单模式：顶部 MENU_ROWS 行不滚动，下方为滚动区域。
+fn menu_enter() {
+    if !is_tty(libc::STDOUT_FILENO) {
+        return;
+    }
+    let (_, rows) = term_size();
+    if rows <= MENU_ROWS + 1 {
+        return;
+    }
+    menu_enabled().store(true, Ordering::Relaxed);
+    let mut out = std::io::stdout();
+    let _ = write!(
+        out,
+        "\x1b[2J\x1b[{};{}r\x1b[{};1H",
+        MENU_ROWS + 1,
+        rows,
+        MENU_ROWS + 1
+    );
+    let _ = out.flush();
+    draw_menu();
+}
+
+fn menu_leave() {
+    if !menu_enabled().swap(false, Ordering::Relaxed) {
+        return;
+    }
+    let mut out = std::io::stdout();
+    let _ = write!(out, "\x1b[r\x1b[2J\x1b[H");
+    let _ = out.flush();
 }
 
 impl Ui {
@@ -1468,7 +1785,6 @@ impl Ui {
             meter_start: None,
             meter_tokens: 0.0,
             last_bar_draw: None,
-            bar_visible: false,
         }
     }
     fn stop_sp(&mut self) {
@@ -1496,19 +1812,10 @@ impl Ui {
         self.think_started = false;
     }
     fn clear_bar(&mut self) {
-        if self.bar_visible {
-            let (_, rows) = term_size();
-            let mut out = std::io::stdout();
-            let _ = write!(out, "\x1b7\x1b[{};1H\x1b[2K\x1b8", rows);
-            let _ = out.flush();
-            self.bar_visible = false;
-        }
+        draw_menu();
     }
-    /// 在终端底行画实时生成速度状态栏（保存/恢复光标，不打断流式文本）。
+    /// 把实时生成速度同步到顶部固定菜单（节流重绘）。
     fn draw_bar(&mut self, force: bool) {
-        if !is_tty(libc::STDOUT_FILENO) {
-            return;
-        }
         let now = Instant::now();
         if !force
             && self
@@ -1525,22 +1832,14 @@ impl Ui {
         if elapsed <= 0.0 {
             return;
         }
-        let tps = self.meter_tokens / elapsed;
-        let (cols, rows) = term_size();
-        let text = format!(
-            " ⚡ {:.1} tok/s · {:.0} tok · {:.1}s",
-            tps, self.meter_tokens, elapsed
-        );
-        let text: String = text.chars().take(cols.saturating_sub(1)).collect();
-        let mut out = std::io::stdout();
-        let _ = write!(
-            out,
-            "\x1b7\x1b[{};1H\x1b[2K\x1b[2m{}\x1b[0m\x1b8",
-            rows, text
-        );
-        let _ = out.flush();
+        {
+            let mut ms = menu_state().lock().unwrap();
+            ms.tps = self.meter_tokens / elapsed;
+            ms.tokens = self.meter_tokens;
+            ms.elapsed = elapsed;
+        }
         self.last_bar_draw = Some(now);
-        self.bar_visible = true;
+        draw_menu();
     }
     fn measure(&mut self, s: &str) {
         self.meter_tokens += est_tokens(s);
@@ -1632,6 +1931,7 @@ impl Ui {
             let list = todos().lock().unwrap().clone();
             if list.is_empty() {
                 println!("{}", tc(DIM, "  └─ 待办清单已清空"));
+                draw_menu();
                 return;
             }
             let done = list.iter().filter(|(_, st)| st == "completed").count();
@@ -1644,6 +1944,7 @@ impl Ui {
                 println!("{}{} {}. {}", tc(DIM, "  ├─ "), tc(color, mark), i + 1, content);
             }
             println!("{}", tc(DIM, &format!("  └─ 完成 {}/{}", done, list.len())));
+            draw_menu();
             return;
         }
         let code_re = Regex::new(r"^\[exit (-?\d+)\]").unwrap();
@@ -1684,7 +1985,7 @@ fn run_agent(messages: &mut Vec<Value>, cfg: &Config, ui: &mut Ui) -> Option<Str
 
 fn run_agent_inner(messages: &mut Vec<Value>, cfg: &Config, ui: &mut Ui) -> Option<String> {
     loop {
-        prune(messages);
+        auto_compact(messages);
         ui.round();
         let res = chat(cfg, messages, ui);
         let (text, calls) = match res {
@@ -1751,11 +2052,14 @@ fn run_agent_inner(messages: &mut Vec<Value>, cfg: &Config, ui: &mut Ui) -> Opti
 
 fn do_turn(cfg: &Config, messages: &mut Vec<Value>) -> Option<String> {
     clear_interrupt();
+    menu_init(cfg);
+    update_ctx_usage(messages);
     let mut ui = Ui::new(cfg.show_thinking);
     let out = run_agent(messages, cfg, &mut ui);
     if ui.text_on {
         println!();
     }
+    update_ctx_usage(messages);
     out
 }
 
@@ -1817,6 +2121,7 @@ fn cmd_models(cfg: &Config, kw: &str) {
         }
     };
     update_model_cache(&models);
+    apply_ctx_limit(&models, &cfg.model);
     let kw = kw.to_lowercase();
     let mut rows: Vec<(String, String, String)> = Vec::new();
     for m in &models {
@@ -2044,6 +2349,7 @@ fn pick_model(cfg: &mut Config) -> bool {
         }
     };
     update_model_cache(&models);
+    apply_ctx_limit(&models, &cfg.model);
     let rows = model_rows(&models);
     if rows.is_empty() {
     println!("{}", tc(DIM, "网关没有可用模型"));
@@ -2168,6 +2474,9 @@ fn pick_model(cfg: &mut Config) -> bool {
     if let Some(id) = result {
         cfg.model = id.clone();
         save_cfg(cfg);
+        apply_ctx_limit(&models, &id);
+        menu_init(cfg);
+        draw_menu();
         println!("{}", tc(GREEN, &format!("模型已切换并保存: {}", id)));
         return true;
     }
@@ -2203,6 +2512,8 @@ fn handle_slash(line: &str, cfg: &mut Config, messages: &mut Vec<Value>) -> bool
             if !rest.is_empty() {
                 cfg.model = rest.to_string();
                 save_cfg(cfg);
+                menu_init(cfg);
+                draw_menu();
                 println!("{}", tc(GREEN, &format!("模型已切换并保存: {}", rest)));
             } else if is_tty(libc::STDIN_FILENO) {
                 pick_model(cfg);
@@ -2276,6 +2587,8 @@ fn handle_slash(line: &str, cfg: &mut Config, messages: &mut Vec<Value>) -> bool
             messages.clear();
             messages.push(system_msg());
             todos().lock().unwrap().clear();
+            update_ctx_usage(messages);
+            draw_menu();
             println!("{}", tc(DIM, "已清空对话"));
         }
         "/resume" => match fs::read_to_string(sessions_dir().join("current.json"))
@@ -2296,8 +2609,17 @@ fn handle_slash(line: &str, cfg: &mut Config, messages: &mut Vec<Value>) -> bool
 
 // ---------- REPL ----------
 fn repl(cfg: &mut Config, mut messages: Vec<Value>) {
-    banner(cfg);
     let tty = is_tty(libc::STDIN_FILENO);
+    if tty {
+        menu_init(cfg);
+        menu_enter();
+        if let Ok(models) = list_models(cfg) {
+            update_model_cache(&models);
+            apply_ctx_limit(&models, &cfg.model);
+        }
+    }
+    banner(cfg);
+    update_ctx_usage(&messages);
     if tty {
         match rustyline::Editor::<SiHelper, rustyline::history::DefaultHistory>::new() {
             Ok(mut rl) => {
@@ -2373,6 +2695,9 @@ fn repl(cfg: &mut Config, mut messages: Vec<Value>) {
             do_turn(cfg, &mut messages);
             save_session(&messages);
         }
+    }
+    if tty {
+        menu_leave();
     }
     let turns = messages.iter().filter(|m| m["role"] == "user").count();
     save_session(&messages);
@@ -2612,5 +2937,21 @@ mod tests {
         assert!(r.contains("▶ 2. 步骤二"));
         assert!(r.contains("○ 3. 步骤三"));
         todos().lock().unwrap().clear();
+    }
+
+    #[test]
+    fn auto_compact_summarizes_old_turns() {
+        let mut msgs = vec![system_msg()];
+        for i in 1..=6 {
+            msgs.push(json!({"role": "user", "content": format!("问题{}", i)}));
+            msgs.push(json!({"role": "assistant", "content": format!("回答{}", i)}));
+        }
+        assert!(compact_messages(&mut msgs));
+        let sys = msgs[0]["content"].as_str().unwrap();
+        assert!(sys.contains(SUMMARY_MARK.trim()));
+        assert!(sys.contains("用户: 问题1"));
+        assert_eq!(msgs.iter().filter(|m| m["role"] == "user").count(), COMPACT_KEEP_TURNS);
+        // 只剩保留轮数时不再压缩
+        assert!(!compact_messages(&mut msgs));
     }
 }
