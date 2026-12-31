@@ -1676,7 +1676,11 @@ fn draw_menu() {
     if !menu_enabled().load(Ordering::Relaxed) || !is_tty(libc::STDOUT_FILENO) {
         return;
     }
-    let (cols, _) = term_size();
+    let (cols, rows) = term_size();
+    if rows <= MENU_ROWS + 1 {
+        return;
+    }
+    let region_end = rows - MENU_ROWS;
     let ms = menu_state().lock().unwrap().clone();
     let (used, limit) = *ctx_state().lock().unwrap();
     let items = todos().lock().unwrap().clone();
@@ -1733,15 +1737,15 @@ fn draw_menu() {
 
     let lines = [line1, line2, line3, line4, line5];
     let mut out = std::io::stdout();
-    let _ = write!(out, "\x1b7");
+    let _ = write!(out, "\x1b7\x1b[1;{}r", region_end);
     for (i, l) in lines.iter().enumerate() {
-        let _ = write!(out, "\x1b[{};1H\x1b[2K{}", i + 1, l);
+        let _ = write!(out, "\x1b[{};1H\x1b[2K{}", region_end + 1 + i, l);
     }
     let _ = write!(out, "\x1b8");
     let _ = out.flush();
 }
 
-/// 进入固定菜单模式：顶部 MENU_ROWS 行不滚动，下方为滚动区域。
+/// 进入固定菜单模式：底部 MENU_ROWS 行不滚动，上方为滚动区域（滚动历史进 scrollback）。
 fn menu_enter() {
     if !is_tty(libc::STDOUT_FILENO) {
         return;
@@ -1751,14 +1755,9 @@ fn menu_enter() {
         return;
     }
     menu_enabled().store(true, Ordering::Relaxed);
+    let region_end = rows - MENU_ROWS;
     let mut out = std::io::stdout();
-    let _ = write!(
-        out,
-        "\x1b[2J\x1b[{};{}r\x1b[{};1H",
-        MENU_ROWS + 1,
-        rows,
-        MENU_ROWS + 1
-    );
+    let _ = write!(out, "\x1b[2J\x1b[1;{}r\x1b[1;1H", region_end);
     let _ = out.flush();
     draw_menu();
 }
@@ -1798,9 +1797,14 @@ impl Ui {
             let n = char_len(&full);
             *think_log().lock().unwrap() = full;
             let (_, rows) = term_size();
+            let eff_rows = if menu_enabled().load(Ordering::Relaxed) {
+                rows.saturating_sub(MENU_ROWS)
+            } else {
+                rows
+            };
             if self.think_lines == 0 {
                 println!("{}", tc(DIM, &format!("  ◇ 思考过程 · {} 字 · /think 查看", n)));
-            } else if self.think_lines <= rows.saturating_sub(2) {
+            } else if self.think_lines <= eff_rows.saturating_sub(2) {
                 print!("\r\x1b[{}A\x1b[J", self.think_lines - 1);
                 println!("{}", tc(DIM, &format!("  ◇ 思考过程 · {} 字 · /think 查看", n)));
             } else {
@@ -2517,6 +2521,7 @@ fn handle_slash(line: &str, cfg: &mut Config, messages: &mut Vec<Value>) -> bool
                 println!("{}", tc(GREEN, &format!("模型已切换并保存: {}", rest)));
             } else if is_tty(libc::STDIN_FILENO) {
                 pick_model(cfg);
+                draw_menu();
             } else {
                 println!("当前模型: {}（/model <id> 切换）", cfg.model);
             }
@@ -2598,6 +2603,7 @@ fn handle_slash(line: &str, cfg: &mut Config, messages: &mut Vec<Value>) -> bool
             Some(data) => {
                 let turns = data.iter().filter(|m| m["role"] == "user").count();
                 *messages = data;
+                update_ctx_usage(messages);
                 println!("{}", tc(DIM, &format!("已恢复上次会话（{} 轮）", turns)));
             }
             None => println!("{}", tc(RED, "没有可恢复的会话")),
