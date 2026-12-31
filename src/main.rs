@@ -429,6 +429,7 @@ fn read_stream(resp: ureq::Response, ui: &mut Ui, recv: &mut u64) -> Result<Chat
                         if let Some(frag) = fnv["arguments"].as_str() {
                             if !frag.is_empty() {
                                 slot.2 = accum_args(&slot.2, frag);
+                                ui.measure(frag);
                             }
                         }
                     }
@@ -1388,6 +1389,15 @@ struct Ui {
     think_started: bool,
     think_col: usize,
     text_on: bool,
+    meter_start: Option<Instant>,
+    meter_tokens: f64,
+    last_bar_draw: Option<Instant>,
+    bar_visible: bool,
+}
+
+/// 粗略 token 估算：ASCII 4 字符 ≈ 1 token，非 ASCII（中文等）1 字符 ≈ 1 token。
+fn est_tokens(s: &str) -> f64 {
+    s.chars().map(|c| if c.is_ascii() { 0.25 } else { 1.0 }).sum()
 }
 
 impl Ui {
@@ -1400,6 +1410,10 @@ impl Ui {
             think_started: false,
             think_col: 0,
             text_on: false,
+            meter_start: None,
+            meter_tokens: 0.0,
+            last_bar_draw: None,
+            bar_visible: false,
         }
     }
     fn stop_sp(&mut self) {
@@ -1426,9 +1440,64 @@ impl Ui {
         self.think_lines = 0;
         self.think_started = false;
     }
+    fn clear_bar(&mut self) {
+        if self.bar_visible {
+            let (_, rows) = term_size();
+            let mut out = std::io::stdout();
+            let _ = write!(out, "\x1b7\x1b[{};1H\x1b[2K\x1b8", rows);
+            let _ = out.flush();
+            self.bar_visible = false;
+        }
+    }
+    /// 在终端底行画实时生成速度状态栏（保存/恢复光标，不打断流式文本）。
+    fn draw_bar(&mut self, force: bool) {
+        if !is_tty(libc::STDOUT_FILENO) {
+            return;
+        }
+        let now = Instant::now();
+        if !force
+            && self
+                .last_bar_draw
+                .map(|t| now.duration_since(t) < Duration::from_millis(120))
+                .unwrap_or(false)
+        {
+            return;
+        }
+        let elapsed = match self.meter_start {
+            Some(t) => now.duration_since(t).as_secs_f64(),
+            None => return,
+        };
+        if elapsed <= 0.0 {
+            return;
+        }
+        let tps = self.meter_tokens / elapsed;
+        let (cols, rows) = term_size();
+        let text = format!(
+            " ⚡ {:.1} tok/s · {:.0} tok · {:.1}s",
+            tps, self.meter_tokens, elapsed
+        );
+        let text: String = text.chars().take(cols.saturating_sub(1)).collect();
+        let mut out = std::io::stdout();
+        let _ = write!(
+            out,
+            "\x1b7\x1b[{};1H\x1b[2K\x1b[2m{}\x1b[0m\x1b8",
+            rows, text
+        );
+        let _ = out.flush();
+        self.last_bar_draw = Some(now);
+        self.bar_visible = true;
+    }
+    fn measure(&mut self, s: &str) {
+        self.meter_tokens += est_tokens(s);
+        self.draw_bar(false);
+    }
     fn round(&mut self) {
         self.stop_sp();
         self.collapse_think();
+        self.clear_bar();
+        self.meter_start = Some(Instant::now());
+        self.meter_tokens = 0.0;
+        self.last_bar_draw = None;
         let sp = Spinner::start("思考中");
         self.sp = Some(sp);
     }
@@ -1441,9 +1510,11 @@ impl Ui {
         }
         print!("{}", d);
         let _ = std::io::stdout().flush();
+        self.measure(d);
     }
     fn think_delta(&mut self, d: &str) {
         self.think_buf.push_str(d);
+        self.measure(d);
         if !self.show_thinking {
             return;
         }
@@ -1476,6 +1547,7 @@ impl Ui {
     fn tool_call(&mut self, name: &str, raw: &str) {
         self.stop_sp();
         self.collapse_think();
+        self.clear_bar();
         let brief = serde_json::from_str::<Value>(raw)
             .ok()
             .and_then(|j| {
@@ -1516,11 +1588,13 @@ impl Ui {
     fn interrupt(&mut self) {
         self.stop_sp();
         self.collapse_think();
+        self.clear_bar();
         println!("{}", tc(YELLOW, "  ⚡ ^C 已中断本轮"));
     }
     fn done(&mut self) {
         self.stop_sp();
         self.collapse_think();
+        self.clear_bar();
     }
 }
 
@@ -2434,5 +2508,13 @@ mod tests {
         };
         assert!(model_matches(&row, &["qwen".into(), "think".into()]));
         assert!(!model_matches(&row, &["claude".into()]));
+    }
+
+    #[test]
+    fn token_estimation() {
+        assert!((est_tokens("") - 0.0).abs() < 1e-9);
+        assert!((est_tokens("abcd") - 1.0).abs() < 1e-9);
+        assert!((est_tokens("中文") - 2.0).abs() < 1e-9);
+        assert!((est_tokens("ab中文") - 2.5).abs() < 1e-9);
     }
 }
