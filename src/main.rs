@@ -928,6 +928,7 @@ fn find_task(tid: &str) -> Option<(TaskMeta, String, Option<i32>)> {
         .find(|(m, _, _)| m.id == tid || m.id.starts_with(tid))
 }
 
+#[derive(Debug)]
 enum ToolErr {
     Interrupted,
     Msg(String),
@@ -1250,6 +1251,31 @@ fn edit_file_tool(path: &str, old_string: &str, new_string: &str, replace_all: b
     format!("✓ 已替换 {} 处 → {}{}", cnt, disp, bak)
 }
 
+fn todos() -> &'static Mutex<Vec<(String, String)>> {
+    static TODOS: OnceLock<Mutex<Vec<(String, String)>>> = OnceLock::new();
+    TODOS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn todo_mark(status: &str) -> &'static str {
+    match status {
+        "completed" => "✓",
+        "in_progress" => "▶",
+        _ => "○",
+    }
+}
+
+fn format_todos(list: &[(String, String)]) -> String {
+    if list.is_empty() {
+        return "待办清单为空".into();
+    }
+    let done = list.iter().filter(|(_, s)| s == "completed").count();
+    let mut out = format!("待办进度 {}/{}：", done, list.len());
+    for (i, (content, status)) in list.iter().enumerate() {
+        out.push_str(&format!("\n{} {}. {}", todo_mark(status), i + 1, content));
+    }
+    out
+}
+
 fn tools() -> Value {
     static TOOLS: OnceLock<Value> = OnceLock::new();
     TOOLS
@@ -1294,7 +1320,17 @@ fn tools() -> Value {
                         "old_string": {"type": "string", "description": "要被替换的原文片段（必须唯一）"},
                         "new_string": {"type": "string", "description": "替换后的新文本，删除内容时传空串"},
                         "replace_all": {"type": "boolean", "description": "true 时替换所有匹配，默认只替换第一处"}},
-                        "required": ["path", "old_string", "new_string"]}}}
+                        "required": ["path", "old_string", "new_string"]}}},
+                {"type": "function", "function": {
+                    "name": "todo",
+                    "description": "维护当前任务的待办清单。多步骤任务开始时先调用一次列出全部步骤，之后每完成或推进一步就再次调用并传入完整清单更新状态。",
+                    "parameters": {"type": "object", "properties": {
+                        "items": {"type": "array", "description": "完整待办清单，按执行顺序排列（每次调用覆盖旧清单）",
+                            "items": {"type": "object", "properties": {
+                                "content": {"type": "string", "description": "步骤描述"},
+                                "status": {"type": "string", "enum": ["pending", "in_progress", "completed"], "description": "状态：待办 / 进行中 / 已完成"}},
+                                "required": ["content", "status"]}}},
+                        "required": ["items"]}}}
             ])
         })
         .clone()
@@ -1348,6 +1384,24 @@ fn dispatch(name: &str, args: &Value) -> Result<String, ToolErr> {
             args["new_string"].as_str().unwrap_or(""),
             truthy(&args["replace_all"]),
         )),
+        "todo" => {
+            let mut list: Vec<(String, String)> = Vec::new();
+            for it in args["items"].as_array().map(|a| a.as_slice()).unwrap_or(&[]) {
+                let content = it["content"].as_str().unwrap_or("").trim().to_string();
+                if content.is_empty() {
+                    continue;
+                }
+                let status = match it["status"].as_str().unwrap_or("pending") {
+                    "completed" | "done" => "completed",
+                    "in_progress" | "doing" => "in_progress",
+                    _ => "pending",
+                };
+                list.push((content, status.to_string()));
+            }
+            *todos().lock().unwrap() = list;
+            let text = format_todos(&todos().lock().unwrap());
+            Ok(text)
+        }
         _ => Ok(format!("未知工具: {}", name)),
     }
 }
@@ -1360,6 +1414,7 @@ const SYSTEM_PROMPT: &str = "你是 si，一个直接运行在用户 Linux 终�
 3. write_file —— 写文件（新建或整体覆盖，覆盖前自动备份为 <文件名>.si-bak）。
 4. edit_file —— 精确替换编辑已有文件（old_string 唯一匹配；局部修改首选，比 sed 安全）。
 5. bing_search —— 用 bing.com 搜索网页。需要实时信息、外部文档、不确定的事实时使用。
+6. todo —— 维护当前任务的待办清单：items 传入完整清单，每项含 content 和 status（pending / in_progress / completed）。多步骤任务开始前先调用一次列出全部步骤，之后每推进或完成一步就再调用一次更新状态，全部结束后所有项应为 completed；简单一问一答或单步操作不需要调用。
 
 工具选择：读、写、改代码和文本文件时优先用 read_file / write_file / edit_file，不要用 cat / echo / sed 拼接凑合；需要管道、grep、批量处理或执行时才用 bash。修改文件前先 read_file 看清原文，edit_file 的 old_string 要带足上下文保证唯一。
 
@@ -1548,14 +1603,18 @@ impl Ui {
         self.stop_sp();
         self.collapse_think();
         self.clear_bar();
-        let brief = serde_json::from_str::<Value>(raw)
-            .ok()
-            .and_then(|j| {
-                ["command", "query", "path"]
-                    .iter()
-                    .find_map(|k| j[*k].as_str().map(|s| s.to_string()))
-            })
-            .unwrap_or_else(|| raw.to_string());
+        let brief = if name == "todo" {
+            "更新待办清单".to_string()
+        } else {
+            serde_json::from_str::<Value>(raw)
+                .ok()
+                .and_then(|j| {
+                    ["command", "query", "path"]
+                        .iter()
+                        .find_map(|k| j[*k].as_str().map(|s| s.to_string()))
+                })
+                .unwrap_or_else(|| raw.to_string())
+        };
         let brief: String = brief
             .replace('\n', " ⇢ ")
             .chars()
@@ -1568,7 +1627,25 @@ impl Ui {
             tc(DIM, &format!("  {}", brief))
         );
     }
-    fn tool_result(&mut self, _name: &str, s: &str) {
+    fn tool_result(&mut self, name: &str, s: &str) {
+        if name == "todo" {
+            let list = todos().lock().unwrap().clone();
+            if list.is_empty() {
+                println!("{}", tc(DIM, "  └─ 待办清单已清空"));
+                return;
+            }
+            let done = list.iter().filter(|(_, st)| st == "completed").count();
+            for (i, (content, status)) in list.iter().enumerate() {
+                let (color, mark) = match status.as_str() {
+                    "completed" => (GREEN, "✓"),
+                    "in_progress" => (YELLOW, "▶"),
+                    _ => (DIM, "○"),
+                };
+                println!("{}{} {}. {}", tc(DIM, "  ├─ "), tc(color, mark), i + 1, content);
+            }
+            println!("{}", tc(DIM, &format!("  └─ 完成 {}/{}", done, list.len())));
+            return;
+        }
         let code_re = Regex::new(r"^\[exit (-?\d+)\]").unwrap();
         if let Some(c) = code_re.captures(s) {
             let code: i32 = c[1].parse().unwrap_or(0);
@@ -2198,6 +2275,7 @@ fn handle_slash(line: &str, cfg: &mut Config, messages: &mut Vec<Value>) -> bool
         "/clear" => {
             messages.clear();
             messages.push(system_msg());
+            todos().lock().unwrap().clear();
             println!("{}", tc(DIM, "已清空对话"));
         }
         "/resume" => match fs::read_to_string(sessions_dir().join("current.json"))
@@ -2516,5 +2594,23 @@ mod tests {
         assert!((est_tokens("abcd") - 1.0).abs() < 1e-9);
         assert!((est_tokens("中文") - 2.0).abs() < 1e-9);
         assert!((est_tokens("ab中文") - 2.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn todo_list_tracks_progress() {
+        let r = dispatch(
+            "todo",
+            &json!({"items": [
+                {"content": "步骤一", "status": "completed"},
+                {"content": "步骤二", "status": "in_progress"},
+                {"content": "步骤三", "status": "pending"}
+            ]}),
+        )
+        .unwrap();
+        assert!(r.contains("待办进度 1/3"));
+        assert!(r.contains("✓ 1. 步骤一"));
+        assert!(r.contains("▶ 2. 步骤二"));
+        assert!(r.contains("○ 3. 步骤三"));
+        todos().lock().unwrap().clear();
     }
 }
