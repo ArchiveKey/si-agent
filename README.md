@@ -18,6 +18,9 @@ Rust 实现，核心逻辑在 `src/main.rs`，编译产物是单个可执行文�
 - **待办清单（todo 工具）**：AI 执行多步骤任务时自动列出待办，实时显示每步状态（✓ 完成 / ▶ 进行中 / ○ 待办）和完成进度
 - **底部固定菜单**：终端底部 5 行固定不滚动，一直显示当前模型/网关、实时 tok/s 与耗时、上下文占用进度条、待办清单；上方对话区正常滚动，历史进终端 scrollback 可回看
 - **上下文自动压缩**：用量超过模型上下文上限 70% 时自动把最早若干轮摘要进 system 消息、只保留最近 3 轮，并裁剪早期工具输出
+- **多语言**：界面支持中文 / English（`lang` 设置或 `SI_LANG` 环境变量），菜单、提示符、帮助、状态输出随语言切换
+- **设置**：`/settings` 打开全屏设置界面（语言、思考显示、模型、max_tokens、base_url、api_key），或 `/settings <项> <值>` 直接修改并持久保存
+- **自更新**：`si --update` 或 `/update` 检查 GitHub Release 新版本，自动对多个 GitHub 镜像测速并选最快下载替换自身
 
 ## 安装
 
@@ -41,6 +44,8 @@ si --models            # 列出网关可用模型
 si --jobs              # 后台任务列表
 si --logs <id>         # 查看后台任务日志
 si --kill <id>         # 停止后台任务
+si --update            # 检查新版本并自动更新（镜像测速选最快）
+si --version           # 显示版本
 ```
 
 ### REPL 内命令
@@ -49,6 +54,8 @@ si --kill <id>         # 停止后台任务
 |---|---|
 | `/models [关键词]` | 列出可用模型 |
 | `/model [id]` | 切换模型（持久保存）；不带参数打开带搜索的交互式选择列表 |
+| `/settings [项 值]` | 查看/修改设置（`lang`、`show_thinking`、`model`、`max_tokens`、`base_url`、`api_key`）；不带参数打开交互式设置界面 |
+| `/update` | 检查并自动更新到最新 Release（GitHub 镜像测速选最快） |
 | `/search <关键词>` | 直接 Bing 搜索（不走模型） |
 | `/think [on\|off]` | 查看上一轮思考过程全文 / 开关实时显示（Cline 式：流式显示，显示完自动收起为一行摘要） |
 | `/jobs` `/logs <id> [n]` `/kill <id>` | 管理后台任务 |
@@ -56,7 +63,7 @@ si --kill <id>         # 停止后台任务
 
 ## 配置
 
-配置文件 `~/.config/si/config.json`（环境变量 `SI_BASE_URL` / `SI_MODEL` / `SI_API_KEY` 优先）：
+配置文件 `~/.config/si/config.json`（环境变量 `SI_BASE_URL` / `SI_MODEL` / `SI_API_KEY` / `SI_LANG` 优先）：
 
 ```json
 {
@@ -64,7 +71,8 @@ si --kill <id>         # 停止后台任务
   "model": "group/deepseek-flash-rotate",
   "api_key": "",
   "max_tokens": 8192,
-  "show_thinking": true
+  "show_thinking": true,
+  "lang": "zh"
 }
 ```
 

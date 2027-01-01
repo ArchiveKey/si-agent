@@ -30,6 +30,22 @@ const YELLOW: &str = "33";
 const RED: &str = "31";
 const MAG: &str = "35";
 
+// ---------- 多语言 ----------
+static LANG_EN: AtomicBool = AtomicBool::new(false);
+
+fn set_lang(lang: &str) {
+    LANG_EN.store(lang.eq_ignore_ascii_case("en"), Ordering::Relaxed);
+}
+
+/// 按当前语言取文案：zh 中文，en 英文。
+fn t(zh: &str, en: &str) -> String {
+    if LANG_EN.load(Ordering::Relaxed) {
+        en.to_string()
+    } else {
+        zh.to_string()
+    }
+}
+
 fn home() -> PathBuf {
     PathBuf::from(env::var_os("HOME").unwrap_or_else(|| "/".into()))
 }
@@ -56,6 +72,7 @@ struct Config {
     api_key: String,
     max_tokens: i64,
     show_thinking: bool,
+    lang: String,
 }
 
 impl Default for Config {
@@ -66,6 +83,7 @@ impl Default for Config {
             api_key: String::new(),
             max_tokens: 8192,
             show_thinking: true,
+            lang: "zh".into(),
         }
     }
 }
@@ -89,6 +107,9 @@ fn load_cfg() -> Config {
             if let Some(b) = v["show_thinking"].as_bool() {
                 cfg.show_thinking = b;
             }
+            if let Some(s) = v["lang"].as_str() {
+                cfg.lang = s.to_string();
+            }
         }
     }
     if let Ok(s) = env::var("SI_BASE_URL") {
@@ -106,6 +127,12 @@ fn load_cfg() -> Config {
             cfg.api_key = s;
         }
     }
+    if let Ok(s) = env::var("SI_LANG") {
+        if !s.is_empty() {
+            cfg.lang = s;
+        }
+    }
+    set_lang(&cfg.lang);
     cfg
 }
 
@@ -117,6 +144,7 @@ fn save_cfg(cfg: &Config) {
         "api_key": cfg.api_key,
         "max_tokens": cfg.max_tokens,
         "show_thinking": cfg.show_thinking,
+        "lang": cfg.lang,
     });
     if let Ok(s) = serde_json::to_string_pretty(&v) {
         let _ = fs::write(conf_file(), s);
@@ -163,10 +191,13 @@ fn banner(cfg: &Config) {
         "{}",
         box_str(
             &[
-                "⚡ si · 工具: bash + bing_search + 文件读写 · 支持后台任务".into(),
-                format!("模型 {}", cfg.model),
-                format!("网关 {}", cfg.base_url),
-                "/help 查看命令 · Ctrl+D 退出".into(),
+                t(
+                    "⚡ si · 工具: bash + bing_search + 文件读写 · 支持后台任务",
+                    "⚡ si · tools: bash + bing_search + file read/write · background tasks",
+                ),
+                t(&format!("模型 {}", cfg.model), &format!("Model {}", cfg.model)),
+                t(&format!("网关 {}", cfg.base_url), &format!("Gateway {}", cfg.base_url)),
+                t("/help 查看命令 · Ctrl+D 退出", "/help for commands · Ctrl+D to quit"),
             ],
             CYAN
         )
@@ -846,11 +877,19 @@ fn auto_compact(messages: &mut Vec<Value>) {
                 "{}",
                 tc(
                     YELLOW,
-                    &format!(
-                        "  ⚠ 上下文已自动压缩（{:.1}k → {:.1}k tokens，保留最近 {} 轮）",
-                        used / 1000.0,
-                        est_messages_tokens(messages) / 1000.0,
-                        COMPACT_KEEP_TURNS
+                    &t(
+                        &format!(
+                            "  ⚠ 上下文已自动压缩（{:.1}k → {:.1}k tokens，保留最近 {} 轮）",
+                            used / 1000.0,
+                            est_messages_tokens(messages) / 1000.0,
+                            COMPACT_KEEP_TURNS
+                        ),
+                        &format!(
+                            "  ⚠ Context auto-compacted ({:.1}k → {:.1}k tokens, kept last {} turns)",
+                            used / 1000.0,
+                            est_messages_tokens(messages) / 1000.0,
+                            COMPACT_KEEP_TURNS
+                        ),
                     )
                 )
             );
@@ -1574,7 +1613,7 @@ fn est_tokens(s: &str) -> f64 {
     s.chars().map(|c| if c.is_ascii() { 0.25 } else { 1.0 }).sum()
 }
 
-// ---------- 顶部固定菜单 / 上下文状态 ----------
+// ---------- 底部固定菜单 / 上下文状态 ----------
 const MENU_ROWS: usize = 5;
 
 #[derive(Clone)]
@@ -1671,7 +1710,7 @@ fn fit_plain(s: &str, cols: usize) -> String {
     out
 }
 
-/// 在终端顶部固定区域绘制菜单，不影响下方滚动输出。
+/// 在终端底部固定区域绘制菜单，不参与上方对话滚动。
 fn draw_menu() {
     if !menu_enabled().load(Ordering::Relaxed) || !is_tty(libc::STDOUT_FILENO) {
         return;
@@ -1686,7 +1725,10 @@ fn draw_menu() {
     let items = todos().lock().unwrap().clone();
 
     let line1 = tc(CYAN, &fit_plain(
-        &format!("⚡ si · 模型 {} · 网关 {}", ms.model, ms.gateway),
+        &t(
+            &format!("⚡ si · 模型 {} · 网关 {}", ms.model, ms.gateway),
+            &format!("⚡ si · Model {} · Gateway {}", ms.model, ms.gateway),
+        ),
         cols,
     ));
     let line2 = tc(DIM, &fit_plain(
@@ -1699,7 +1741,7 @@ fn draw_menu() {
     let ctx_color = if frac >= 0.8 { RED } else if frac >= 0.5 { YELLOW } else { GREEN };
     let line3 = format!(
         "{} {}",
-        tc(DIM, "上下文"),
+        tc(DIM, &t("上下文", "Context")),
         tc(
             ctx_color,
             &fit_plain(
@@ -1715,7 +1757,10 @@ fn draw_menu() {
         )
     );
     let line4 = if items.is_empty() {
-        tc(DIM, &fit_plain("待办 空（多步骤任务时 AI 自动列出）", cols))
+        tc(
+            DIM,
+            &fit_plain(&t("待办 空（多步骤任务时 AI 自动列出）", "Todo empty (AI lists steps automatically)"), cols),
+        )
     } else {
         let done = items.iter().filter(|(_, st)| st == "completed").count();
         let marks: Vec<String> = items
@@ -1729,7 +1774,10 @@ fn draw_menu() {
                 format!("{} {}", m, c)
             })
             .collect();
-        let text = format!("待办 {}/{} · {}", done, items.len(), marks.join("  "));
+        let text = t(
+            &format!("待办 {}/{} · {}", done, items.len(), marks.join("  ")),
+            &format!("Todo {}/{} · {}", done, items.len(), marks.join("  ")),
+        );
         let color = if done == items.len() { GREEN } else { YELLOW };
         tc(color, &fit_plain(&text, cols))
     };
@@ -1803,10 +1851,10 @@ impl Ui {
                 rows
             };
             if self.think_lines == 0 {
-                println!("{}", tc(DIM, &format!("  ◇ 思考过程 · {} 字 · /think 查看", n)));
+                println!("{}", tc(DIM, &t(&format!("  ◇ 思考过程 · {} 字 · /think 查看", n), &format!("  ◇ Thinking · {} chars · /think to view", n))));
             } else if self.think_lines <= eff_rows.saturating_sub(2) {
                 print!("\r\x1b[{}A\x1b[J", self.think_lines - 1);
-                println!("{}", tc(DIM, &format!("  ◇ 思考过程 · {} 字 · /think 查看", n)));
+                println!("{}", tc(DIM, &t(&format!("  ◇ 思考过程 · {} 字 · /think 查看", n), &format!("  ◇ Thinking · {} chars · /think to view", n))));
             } else {
                 println!();
             }
@@ -1856,7 +1904,7 @@ impl Ui {
         self.meter_start = Some(Instant::now());
         self.meter_tokens = 0.0;
         self.last_bar_draw = None;
-        let sp = Spinner::start("思考中");
+        let sp = Spinner::start(&t("思考中", "Thinking"));
         self.sp = Some(sp);
     }
     fn delta(&mut self, d: &str) {
@@ -1907,7 +1955,7 @@ impl Ui {
         self.collapse_think();
         self.clear_bar();
         let brief = if name == "todo" {
-            "更新待办清单".to_string()
+            t("更新待办清单", "Updating todo list")
         } else {
             serde_json::from_str::<Value>(raw)
                 .ok()
@@ -1934,7 +1982,7 @@ impl Ui {
         if name == "todo" {
             let list = todos().lock().unwrap().clone();
             if list.is_empty() {
-                println!("{}", tc(DIM, "  └─ 待办清单已清空"));
+                println!("{}", tc(DIM, &t("  └─ 待办清单已清空", "  └─ Todo list cleared")));
                 draw_menu();
                 return;
             }
@@ -1947,7 +1995,7 @@ impl Ui {
                 };
                 println!("{}{} {}. {}", tc(DIM, "  ├─ "), tc(color, mark), i + 1, content);
             }
-            println!("{}", tc(DIM, &format!("  └─ 完成 {}/{}", done, list.len())));
+            println!("{}", tc(DIM, &t(&format!("  └─ 完成 {}/{}", done, list.len()), &format!("  └─ Done {}/{}", done, list.len()))));
             draw_menu();
             return;
         }
@@ -1958,20 +2006,20 @@ impl Ui {
             let mark = if code == 0 { "✓" } else { "✗" };
             println!("{}{}", tc(DIM, "  └─ "), tc(color, &format!("{} exit {}", mark, code)));
         } else if s.starts_with('✓') {
-            println!("{}{}", tc(DIM, "  └─ "), tc(GREEN, "✓ 完成"));
+            println!("{}{}", tc(DIM, "  └─ "), tc(GREEN, &t("✓ 完成", "✓ done")));
         } else if s.starts_with("错误") {
             let first = s.lines().next().unwrap_or("");
             let short: String = first.chars().take(90).collect();
             println!("{}{}", tc(DIM, "  └─ "), tc(RED, &format!("✗ {}", short)));
         } else {
-            println!("  {}✓ 完成", tc(DIM, "└─ "));
+            println!("  {}✓ {}", tc(DIM, "└─ "), t("完成", "done"));
         }
     }
     fn interrupt(&mut self) {
         self.stop_sp();
         self.collapse_think();
         self.clear_bar();
-        println!("{}", tc(YELLOW, "  ⚡ ^C 已中断本轮"));
+        println!("{}", tc(YELLOW, &t("  ⚡ ^C 已中断本轮", "  ⚡ ^C Interrupted")));
     }
     fn done(&mut self) {
         self.stop_sp();
@@ -1999,7 +2047,7 @@ fn run_agent_inner(messages: &mut Vec<Value>, cfg: &Config, ui: &mut Ui) -> Opti
                 return None;
             }
             Err(ChatErr::Other(msg)) => {
-                println!("  {}", tc(RED, &format!("✗ 请求失败: {}", msg)));
+                println!("  {}", tc(RED, &t(&format!("✗ 请求失败: {}", msg), &format!("✗ Request failed: {}", msg))));
                 return None;
             }
         };
@@ -2120,7 +2168,7 @@ fn cmd_models(cfg: &Config, kw: &str) {
     let models = match list_models(cfg) {
         Ok(m) => m,
         Err(e) => {
-            println!("{}", tc(RED, &format!("获取模型列表失败: {}", e)));
+            println!("{}", tc(RED, &t(&format!("获取模型列表失败: {}", e), &format!("Failed to list models: {}", e))));
             return;
         }
     };
@@ -2166,10 +2214,9 @@ fn cmd_models(cfg: &Config, kw: &str) {
         "{}",
         tc(
             DIM,
-            &format!(
-                "共 {}/{} 个 · ● 当前模型 · /model <id> 切换",
-                rows.len(),
-                models.len()
+            &t(
+                &format!("共 {}/{} 个 · ● 当前模型 · /model <id> 切换", rows.len(), models.len()),
+                &format!("Total {}/{} · ● current · /model <id> to switch", rows.len(), models.len()),
             )
         )
     );
@@ -2199,17 +2246,27 @@ fn cmd_search(q: &str, count: i64) {
 }
 
 fn cmd_jobs() {
-    let rows = list_tasks();
+    let rows: Vec<(TaskMeta, String, Option<i32>)> = list_tasks()
+        .into_iter()
+        .map(|(m, st, c)| {
+            let disp = match st.as_str() {
+                "运行中" => t("运行中", "running"),
+                "完成" => t("完成", "done"),
+                _ => t("已退出(异常终止)", "exited (aborted)"),
+            };
+            (m, disp, c)
+        })
+        .collect();
     if rows.is_empty() {
-        println!("{}", tc(DIM, "没有后台任务"));
+        println!("{}", tc(DIM, &t("没有后台任务", "No background tasks")));
         return;
     }
     let wid = rows.iter().map(|(m, _, _)| wlen(&m.id)).max().unwrap_or(0);
     let wst = rows.iter().map(|(_, st, _)| wlen(st)).max().unwrap_or(0);
     for (meta, st, code) in rows {
-        let color = if st == "运行中" {
+        let color = if st == t("运行中", "running") {
             YELLOW
-        } else if st == "完成" {
+        } else if st == t("完成", "done") {
             DIM
         } else {
             RED
@@ -2229,7 +2286,7 @@ fn cmd_jobs() {
 fn cmd_logs(tid: &str, n: usize) {
     let log = tasks_dir().join(format!("{}.log", tid));
     if !log.exists() {
-        println!("{}", tc(RED, &format!("日志不存在: {}", log.to_string_lossy())));
+        println!("{}", tc(RED, &t(&format!("日志不存在: {}", log.to_string_lossy()), &format!("Log not found: {}", log.to_string_lossy()))));
         return;
     }
     let bytes = fs::read(&log).unwrap_or_default();
@@ -2237,12 +2294,12 @@ fn cmd_logs(tid: &str, n: usize) {
     let lines: Vec<&str> = text.lines().collect();
     let start = lines.len().saturating_sub(n);
     let out = lines[start..].join("\n");
-    println!("{}", if out.is_empty() { "(空)".to_string() } else { out });
+    println!("{}", if out.is_empty() { t("(空)", "(empty)") } else { out });
 }
 
 fn cmd_kill(tid: &str) {
     let Some((meta, _, _)) = find_task(tid) else {
-        println!("{}", tc(RED, "找不到该任务"));
+        println!("{}", tc(RED, &t("找不到该任务", "Task not found")));
         return;
     };
     let rc = unsafe { libc::kill(-(meta.pid as i32), libc::SIGTERM) };
@@ -2251,22 +2308,25 @@ fn cmd_kill(tid: &str) {
             "{}",
             tc(
                 GREEN,
-                &format!("已向任务 {} (进程组 {}) 发送 SIGTERM", meta.id, meta.pid)
+                &t(
+                    &format!("已向任务 {} (进程组 {}) 发送 SIGTERM", meta.id, meta.pid),
+                    &format!("Sent SIGTERM to task {} (process group {})", meta.id, meta.pid),
+                )
             )
         );
     } else {
         let err = std::io::Error::last_os_error();
         match err.raw_os_error() {
-            Some(libc::ESRCH) => println!("{}", tc(DIM, "进程已不存在")),
-            Some(libc::EPERM) => println!("{}", tc(RED, "无权限停止该进程")),
-            _ => println!("{}", tc(RED, &format!("发送 SIGTERM 失败: {}", err))),
+            Some(libc::ESRCH) => println!("{}", tc(DIM, &t("进程已不存在", "Process no longer exists"))),
+            Some(libc::EPERM) => println!("{}", tc(RED, &t("无权限停止该进程", "Permission denied"))),
+            _ => println!("{}", tc(RED, &t(&format!("发送 SIGTERM 失败: {}", err), &format!("Failed to send SIGTERM: {}", err)))),
         }
     }
 }
 
 const SLASH_COMMANDS: &[&str] = &[
-    "/help", "/models", "/model", "/search", "/think", "/jobs", "/logs", "/kill", "/clear",
-    "/resume", "/exit", "/quit", "/q",
+    "/help", "/models", "/model", "/settings", "/update", "/search", "/think", "/jobs", "/logs",
+    "/kill", "/clear", "/resume", "/exit", "/quit", "/q",
 ];
 
 struct SiHelper;
@@ -2298,6 +2358,7 @@ impl Completer for SiHelper {
             let cmd = before.split_whitespace().next().unwrap_or("");
             let candidates: Vec<String> = match cmd {
                 "/think" => vec!["on".into(), "off".into()],
+                "/settings" => SETTING_KEYS.iter().map(|s| s.to_string()).collect(),
                 "/model" => model_cache().lock().unwrap().clone(),
                 "/logs" => list_tasks().into_iter().map(|(m, _, _)| m.id).collect(),
                 _ => Vec::new(),
@@ -2348,7 +2409,7 @@ fn pick_model(cfg: &mut Config) -> bool {
     let models = match list_models(cfg) {
         Ok(m) => m,
         Err(e) => {
-            println!("{}", tc(RED, &format!("获取模型列表失败: {}", e)));
+            println!("{}", tc(RED, &t(&format!("获取模型列表失败: {}", e), &format!("Failed to list models: {}", e))));
             return false;
         }
     };
@@ -2356,14 +2417,14 @@ fn pick_model(cfg: &mut Config) -> bool {
     apply_ctx_limit(&models, &cfg.model);
     let rows = model_rows(&models);
     if rows.is_empty() {
-    println!("{}", tc(DIM, "网关没有可用模型"));
+    println!("{}", tc(DIM, &t("网关没有可用模型", "No models available on gateway")));
     return false;
     }
     let mut out = std::io::stdout();
     let _alt = match AltScreen::enter() {
         Ok(g) => g,
         Err(e) => {
-            println!("{}", tc(RED, &format!("无法进入交互模式: {}", e)));
+            println!("{}", tc(RED, &t(&format!("无法进入交互模式: {}", e), &format!("Cannot enter interactive mode: {}", e))));
             return false;
         }
     };
@@ -2389,13 +2450,13 @@ fn pick_model(cfg: &mut Config) -> bool {
         let _ = queue!(out, cursor::MoveTo(0, 0), Clear(ClearType::All));
         let _ = queue!(
             out,
-            Print(tc(CYAN, "选择模型 · 输入搜索 · ↑↓ 移动 · Enter 确认 · Esc 取消"))
+            Print(tc(CYAN, &t("选择模型 · 输入搜索 · ↑↓ 移动 · Enter 确认 · Esc 取消", "Select model · type to search · ↑↓ move · Enter confirm · Esc cancel")))
         );
         let _ = queue!(
             out,
             cursor::MoveTo(0, 1),
             Clear(ClearType::CurrentLine),
-            Print(format!("搜索 ❯ {}", query))
+            Print(t(&format!("搜索 ❯ {}", query), &format!("Search ❯ {}", query)))
         );
         let mut y = 2u16;
         if filtered.is_empty() {
@@ -2403,7 +2464,7 @@ fn pick_model(cfg: &mut Config) -> bool {
                 out,
                 cursor::MoveTo(0, y),
                 Clear(ClearType::CurrentLine),
-                Print(tc(DIM, "  (无匹配模型)"))
+                Print(tc(DIM, &t("  (无匹配模型)", "  (no matching models)")))
             );
             y += 1;
         }
@@ -2430,7 +2491,10 @@ fn pick_model(cfg: &mut Config) -> bool {
             Clear(ClearType::CurrentLine),
             Print(tc(
                 DIM,
-                &format!("{}/{} 个 · 当前 {}", filtered.len(), rows.len(), cfg.model)
+                &t(
+                    &format!("{}/{} 个 · 当前 {}", filtered.len(), rows.len(), cfg.model),
+                    &format!("{}/{} · current {}", filtered.len(), rows.len(), cfg.model),
+                )
             ))
         );
         let _ = out.flush();
@@ -2481,16 +2545,228 @@ fn pick_model(cfg: &mut Config) -> bool {
         apply_ctx_limit(&models, &id);
         menu_init(cfg);
         draw_menu();
-        println!("{}", tc(GREEN, &format!("模型已切换并保存: {}", id)));
+        println!("{}", tc(GREEN, &t(&format!("模型已切换并保存: {}", id), &format!("Model switched and saved: {}", id))));
         return true;
     }
     false
 }
 
-const HELP_TEXT: &str = "命令：
+// ---------- 设置 ----------
+const SETTING_KEYS: &[&str] = &["lang", "show_thinking", "model", "max_tokens", "base_url", "api_key"];
+
+fn setting_value(cfg: &Config, key: &str) -> String {
+    match key {
+        "lang" => cfg.lang.clone(),
+        "show_thinking" => if cfg.show_thinking { "on".into() } else { "off".into() },
+        "model" => cfg.model.clone(),
+        "max_tokens" => cfg.max_tokens.to_string(),
+        "base_url" => cfg.base_url.clone(),
+        "api_key" => if cfg.api_key.is_empty() { "(none)".into() } else { "***".into() },
+        _ => String::new(),
+    }
+}
+
+fn apply_setting(cfg: &mut Config, key: &str, val: &str) -> Result<String, String> {
+    match key {
+        "lang" => {
+            let v = val.to_lowercase();
+            if v != "zh" && v != "en" {
+                return Err(t("语言只能是 zh 或 en", "lang must be zh or en"));
+            }
+            cfg.lang = v.clone();
+            set_lang(&v);
+        }
+        "show_thinking" => match val.to_lowercase().as_str() {
+            "on" | "true" | "1" => cfg.show_thinking = true,
+            "off" | "false" | "0" => cfg.show_thinking = false,
+            _ => return Err(t("show_thinking 只能是 on 或 off", "show_thinking must be on or off")),
+        },
+        "model" => {
+            cfg.model = val.to_string();
+            menu_init(cfg);
+        }
+        "max_tokens" => {
+            let n: i64 = val
+                .parse()
+                .map_err(|_| t("max_tokens 必须是正整数", "max_tokens must be a positive integer"))?;
+            if n <= 0 {
+                return Err(t("max_tokens 必须是正整数", "max_tokens must be a positive integer"));
+            }
+            cfg.max_tokens = n;
+        }
+        "base_url" => {
+            cfg.base_url = val.to_string();
+            menu_init(cfg);
+        }
+        "api_key" => cfg.api_key = val.to_string(),
+        _ => {
+            return Err(t(
+                &format!("未知设置项: {}（可选: {}）", key, SETTING_KEYS.join(", ")),
+                &format!("Unknown setting: {} (valid: {})", key, SETTING_KEYS.join(", ")),
+            ))
+        }
+    }
+    save_cfg(cfg);
+    draw_menu();
+    Ok(t(
+        &format!("{} = {}（已保存）", key, setting_value(cfg, key)),
+        &format!("{} = {} (saved)", key, setting_value(cfg, key)),
+    ))
+}
+
+fn cmd_settings(cfg: &mut Config, rest: &str) {
+    let mut parts = rest.splitn(2, |c: char| c.is_whitespace());
+    let key = parts.next().unwrap_or("").trim();
+    let val = parts.next().unwrap_or("").trim();
+    if !key.is_empty() {
+        if val.is_empty() {
+            println!("{} = {}", key, setting_value(cfg, key));
+        } else {
+            match apply_setting(cfg, key, val) {
+                Ok(msg) => println!("{}", tc(GREEN, &msg)),
+                Err(e) => println!("{}", tc(RED, &e)),
+            }
+        }
+        return;
+    }
+    if is_tty(libc::STDIN_FILENO) {
+        settings_screen(cfg);
+        return;
+    }
+    for k in SETTING_KEYS {
+        println!("  {} = {}", pad(k, 14), setting_value(cfg, k));
+    }
+}
+
+/// 全屏交互式设置：↑↓ 选择，Enter 切换布尔/语言或编辑文本，model 行打开模型选择器。
+fn settings_screen(cfg: &mut Config) {
+    let mut out = std::io::stdout();
+    let _alt = match AltScreen::enter() {
+        Ok(g) => g,
+        Err(e) => {
+            println!(
+                "{}",
+                tc(RED, &t(&format!("无法进入交互模式: {}", e), &format!("Cannot enter interactive mode: {}", e)))
+            );
+            return;
+        }
+    };
+    let mut sel = 0usize;
+    let mut editing: Option<String> = None;
+    let mut open_model = false;
+    loop {
+        let (cols, term_rows) = crossterm::terminal::size().unwrap_or((80, 24));
+        let _ = queue!(out, cursor::MoveTo(0, 0), Clear(ClearType::All));
+        let _ = queue!(
+            out,
+            Print(tc(
+                CYAN,
+                &t("设置 · ↑↓ 移动 · Enter 修改/切换 · Esc 退出", "Settings · ↑↓ move · Enter edit/toggle · Esc exit")
+            ))
+        );
+        for (i, k) in SETTING_KEYS.iter().enumerate() {
+            let line = format!("{} = {}", pad(k, 14), setting_value(cfg, k));
+            let line: String = line.chars().take(cols.saturating_sub(1) as usize).collect();
+            let _ = queue!(out, cursor::MoveTo(0, (i + 2) as u16), Clear(ClearType::CurrentLine));
+            if i == sel {
+                let _ = queue!(out, SetAttribute(Attribute::Reverse), Print(format!(" {}", line)), SetAttribute(Attribute::Reset));
+            } else {
+                let _ = queue!(out, Print(format!(" {}", line)));
+            }
+        }
+        if let Some(buf) = &editing {
+            let prompt = format!("{} {} = ", t("编辑", "Edit"), SETTING_KEYS[sel]);
+            let col = (wlen(&prompt) + wlen(buf)).min(cols.saturating_sub(1) as usize) as u16;
+            let _ = queue!(
+                out,
+                cursor::MoveTo(0, term_rows.saturating_sub(1)),
+                Clear(ClearType::CurrentLine),
+                cursor::Show,
+                Print(format!("{}{}", prompt, buf)),
+                cursor::MoveTo(col, term_rows.saturating_sub(1))
+            );
+        } else {
+            let _ = queue!(
+                out,
+                cursor::MoveTo(0, term_rows.saturating_sub(1)),
+                Clear(ClearType::CurrentLine),
+                cursor::Hide,
+                Print(tc(DIM, &t("设置保存在 ~/.config/si/config.json", "Settings saved in ~/.config/si/config.json")))
+            );
+        }
+        let _ = out.flush();
+        match event::read() {
+            Ok(Event::Key(k)) if k.kind == KeyEventKind::Press || k.kind == KeyEventKind::Repeat => {
+                if let Some(mut buf) = editing.take() {
+                    match k.code {
+                        KeyCode::Esc => {}
+                        KeyCode::Enter => {
+                            let v = buf.trim();
+                            if !v.is_empty() {
+                                if let Err(e) = apply_setting(cfg, SETTING_KEYS[sel], v) {
+                                    println!("{}", tc(RED, &e));
+                                }
+                            }
+                        }
+                        KeyCode::Backspace => {
+                            buf.pop();
+                            editing = Some(buf);
+                        }
+                        KeyCode::Char('u') if k.modifiers.contains(KeyModifiers::CONTROL) => {
+                            editing = Some(String::new());
+                        }
+                        KeyCode::Char(c) if !k.modifiers.contains(KeyModifiers::CONTROL) => {
+                            buf.push(c);
+                            editing = Some(buf);
+                        }
+                        _ => editing = Some(buf),
+                    }
+                    continue;
+                }
+                match k.code {
+                    KeyCode::Esc => break,
+                    KeyCode::Up => sel = if sel == 0 { SETTING_KEYS.len() - 1 } else { sel - 1 },
+                    KeyCode::Down => sel = (sel + 1) % SETTING_KEYS.len(),
+                    KeyCode::Enter => {
+                        let key = SETTING_KEYS[sel];
+                        match key {
+                            "lang" => {
+                                let next = if cfg.lang == "en" { "zh" } else { "en" };
+                                let _ = apply_setting(cfg, "lang", next);
+                            }
+                            "show_thinking" => {
+                                let next = if cfg.show_thinking { "off" } else { "on" };
+                                let _ = apply_setting(cfg, "show_thinking", next);
+                            }
+                            "model" => {
+                                open_model = true;
+                                break;
+                            }
+                            _ => editing = Some(setting_value(cfg, key)),
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+    let _ = queue!(out, cursor::Show);
+    drop(_alt);
+    if open_model {
+        pick_model(cfg);
+    }
+    draw_menu();
+}
+
+fn help_text() -> String {
+    t(
+        "命令：
   /help              本帮助
   /models [关键词]   列出 magpie 网关可用模型（可按关键词过滤）
   /model [id]        切换模型；不带参数打开带搜索的交互式选择列表（持久保存）
+  /settings [项 值]  查看/修改设置（lang、model、base_url、api_key、max_tokens、show_thinking）；不带参数打开交互式设置
   /search <关键词>   直接用 bing.com 搜索（不走模型）
   /think [on|off]    查看上一轮思考过程 / 开关实时显示（显示完自动收起）
   /jobs              后台任务列表
@@ -2498,8 +2774,26 @@ const HELP_TEXT: &str = "命令：
   /kill <id>         停止后台任务
   /clear             清空当前对话
   /resume            恢复上次保存的会话
+  /update            检查新版本并自动更新（GitHub 镜像测速选最快）
   /exit              退出
-其余输入会发给模型；单次执行可运行： si '问题'";
+其余输入会发给模型；单次执行可运行： si '问题'",
+        "Commands:
+  /help              This help
+  /models [keyword]  List models on the magpie gateway (optional filter)
+  /model [id]        Switch model; no args opens interactive searchable picker (persisted)
+  /settings [k v]    Show/change settings (lang, model, base_url, api_key, max_tokens, show_thinking); no args opens interactive settings
+  /search <query>    Search bing.com directly (no model)
+  /think [on|off]    Show last thinking trace / toggle live thinking display
+  /jobs              List background tasks
+  /logs <id> [n]     Show last n lines of a task log (default 40)
+  /kill <id>         Stop a background task
+  /clear             Clear current conversation
+  /resume            Restore last saved session
+  /update            Check for a new release and self-update (picks fastest GitHub mirror)
+  /exit              Quit
+Anything else goes to the model; one-shot: si 'question'",
+    )
+}
 
 fn handle_slash(line: &str, cfg: &mut Config, messages: &mut Vec<Value>) -> bool {
     let mut parts = line.splitn(2, |c: char| c.is_whitespace());
@@ -2508,27 +2802,42 @@ fn handle_slash(line: &str, cfg: &mut Config, messages: &mut Vec<Value>) -> bool
     match cmd.as_str() {
         "/exit" | "/quit" | "/q" => return true,
         "/help" => {
-            let lines: Vec<String> = HELP_TEXT.lines().map(|s| s.to_string()).collect();
+            let lines: Vec<String> = help_text().lines().map(|s| s.to_string()).collect();
             println!("{}", box_str(&lines, DIM));
         }
         "/models" => cmd_models(cfg, rest),
+        "/settings" => cmd_settings(cfg, rest),
+        "/update" => {
+            if let Err(e) = update_self() {
+                println!("{}", tc(RED, &e));
+            }
+        }
         "/model" => {
             if !rest.is_empty() {
                 cfg.model = rest.to_string();
                 save_cfg(cfg);
                 menu_init(cfg);
                 draw_menu();
-                println!("{}", tc(GREEN, &format!("模型已切换并保存: {}", rest)));
+                println!(
+                    "{}",
+                    tc(GREEN, &t(&format!("模型已切换并保存: {}", rest), &format!("Model switched and saved: {}", rest)))
+                );
             } else if is_tty(libc::STDIN_FILENO) {
                 pick_model(cfg);
                 draw_menu();
             } else {
-                println!("当前模型: {}（/model <id> 切换）", cfg.model);
+                println!(
+                    "{}",
+                    t(
+                        &format!("当前模型: {}（/model <id> 切换）", cfg.model),
+                        &format!("Current model: {} (/model <id> to switch)", cfg.model)
+                    )
+                );
             }
         }
         "/search" => {
             if rest.is_empty() {
-                println!("用法: /search <关键词>");
+                println!("{}", t("用法: /search <关键词>", "usage: /search <keyword>"));
             } else {
                 cmd_search(rest, 8);
             }
@@ -2537,13 +2846,18 @@ fn handle_slash(line: &str, cfg: &mut Config, messages: &mut Vec<Value>) -> bool
             "on" | "off" => {
                 cfg.show_thinking = rest.eq_ignore_ascii_case("on");
                 save_cfg(cfg);
+                let state = if cfg.show_thinking {
+                    t("开", "on")
+                } else {
+                    t("关", "off")
+                };
                 println!(
                     "{}",
                     tc(
                         GREEN,
-                        &format!(
-                            "思考过程实时显示: {}（显示完自动收起）",
-                            if cfg.show_thinking { "开" } else { "关" }
+                        &t(
+                            &format!("思考过程实时显示: {}（显示完自动收起）", state),
+                            &format!("Live thinking display: {} (auto-collapses when done)", state)
                         )
                     )
                 );
@@ -2564,7 +2878,10 @@ fn handle_slash(line: &str, cfg: &mut Config, messages: &mut Vec<Value>) -> bool
                     };
                     println!("{}", tc(DIM, &shown));
                 } else {
-                    println!("{}", tc(DIM, "暂无思考记录 · /think on|off 开关实时显示"));
+                    println!(
+                        "{}",
+                        tc(DIM, &t("暂无思考记录 · /think on|off 开关实时显示", "No thinking log · /think on|off toggles live display"))
+                    );
                 }
             }
         },
@@ -2572,7 +2889,7 @@ fn handle_slash(line: &str, cfg: &mut Config, messages: &mut Vec<Value>) -> bool
         "/logs" => {
             let p: Vec<&str> = rest.split_whitespace().collect();
             if p.is_empty() {
-                println!("用法: /logs <id> [行数]");
+                println!("{}", t("用法: /logs <id> [行数]", "usage: /logs <id> [lines]"));
             } else {
                 let n = p
                     .get(1)
@@ -2583,7 +2900,7 @@ fn handle_slash(line: &str, cfg: &mut Config, messages: &mut Vec<Value>) -> bool
         }
         "/kill" => {
             if rest.is_empty() {
-                println!("用法: /kill <id>");
+                println!("{}", t("用法: /kill <id>", "usage: /kill <id>"));
             } else {
                 cmd_kill(rest);
             }
@@ -2594,7 +2911,7 @@ fn handle_slash(line: &str, cfg: &mut Config, messages: &mut Vec<Value>) -> bool
             todos().lock().unwrap().clear();
             update_ctx_usage(messages);
             draw_menu();
-            println!("{}", tc(DIM, "已清空对话"));
+            println!("{}", tc(DIM, &t("已清空对话", "Conversation cleared")));
         }
         "/resume" => match fs::read_to_string(sessions_dir().join("current.json"))
             .ok()
@@ -2604,13 +2921,144 @@ fn handle_slash(line: &str, cfg: &mut Config, messages: &mut Vec<Value>) -> bool
                 let turns = data.iter().filter(|m| m["role"] == "user").count();
                 *messages = data;
                 update_ctx_usage(messages);
-                println!("{}", tc(DIM, &format!("已恢复上次会话（{} 轮）", turns)));
+                println!(
+                    "{}",
+                    tc(DIM, &t(&format!("已恢复上次会话（{} 轮）", turns), &format!("Last session restored ({} turns)", turns)))
+                );
             }
-            None => println!("{}", tc(RED, "没有可恢复的会话")),
+            None => println!("{}", tc(RED, &t("没有可恢复的会话", "No session to restore"))),
         },
-        _ => println!("未知命令，/help 查看帮助"),
+        _ => println!("{}", t("未知命令，/help 查看帮助", "Unknown command, run /help")),
     }
     false
+}
+
+// ---------- 自更新 ----------
+const GITHUB_REPO: &str = "ArchiveKey/si-agent";
+const SI_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// GitHub 加速镜像前缀；"" 表示直连 GitHub
+fn gh_mirrors() -> Vec<(&'static str, &'static str)> {
+    vec![
+        ("github", ""),
+        ("gh-proxy", "https://gh-proxy.com/"),
+        ("ghfast", "https://ghfast.top/"),
+        ("ghproxy.net", "https://ghproxy.net/"),
+    ]
+}
+
+fn with_mirror(prefix: &str, url: &str) -> String {
+    if prefix.is_empty() {
+        url.to_string()
+    } else {
+        format!("{}{}", prefix, url)
+    }
+}
+
+/// 从 releases/latest 的 JSON 取 (tag, 资产下载 URL)
+fn pick_asset(v: &Value) -> Option<(String, String)> {
+    let tag = v["tag_name"].as_str()?.to_string();
+    let assets = v["assets"].as_array()?;
+    let pick = assets
+        .iter()
+        .find(|a| {
+            a["name"]
+                .as_str()
+                .map(|n| n.contains("linux-x86_64") || n == "si")
+                .unwrap_or(false)
+        })
+        .or_else(|| assets.first())?;
+    Some((tag, pick["browser_download_url"].as_str()?.to_string()))
+}
+
+fn update_self() -> Result<String, String> {
+    let api = format!("https://api.github.com/repos/{}/releases/latest", GITHUB_REPO);
+    // 逐个镜像拉取 release 元数据并测速，选最快可达的
+    let mut best: Option<(String, String, String, f64)> = None;
+    for (_, prefix) in gh_mirrors() {
+        let url = with_mirror(prefix, &api);
+        let label = if prefix.is_empty() {
+            t("直连", "direct")
+        } else {
+            prefix.to_string()
+        };
+        let (secs, body) = match probe_url(&url, Duration::from_secs(6)) {
+            Some(x) => x,
+            None => {
+                println!("{}", tc(DIM, &t(&format!("  镜像 {} 不可用", label), &format!("  mirror {} unreachable", label))));
+                continue;
+            }
+        };
+        let v: Value = match serde_json::from_slice(&body) {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        let (tag, asset) = match pick_asset(&v) {
+            Some(x) => x,
+            None => continue,
+        };
+        println!(
+            "{}",
+            tc(DIM, &t(&format!("  镜像 {} 测速 {:.2}s", label, secs), &format!("  mirror {} {:.2}s", label, secs)))
+        );
+        if best.as_ref().map(|b| secs < b.3).unwrap_or(true) {
+            best = Some((prefix.to_string(), tag, asset, secs));
+        }
+    }
+    let (prefix, tag, asset_url, _) = best.ok_or_else(|| {
+        t("无法获取版本信息（GitHub 镜像均不可达，或还没有 release）", "Cannot fetch release info (no GitHub mirror reachable, or no release yet)")
+    })?;
+    if tag.trim_start_matches('v') == SI_VERSION {
+        return Ok(t(&format!("已是最新版本 v{}", SI_VERSION), &format!("Already up to date (v{})", SI_VERSION)));
+    }
+    println!(
+        "{}",
+        tc(CYAN, &t(&format!("发现新版本 {} → 正在通过最快镜像下载…", tag), &format!("New version {} → downloading via fastest mirror…", tag)))
+    );
+    let bytes = fetch_url(&with_mirror(&prefix, &asset_url)).ok_or_else(|| t("下载失败", "Download failed"))?;
+    if bytes.len() < 1024 || &bytes[..4] != b"\x7fELF" {
+        return Err(t("下载内容不是可执行文件，已放弃", "Downloaded content is not an executable, aborted"));
+    }
+    let exe = env::current_exe()
+        .map(|p| fs::canonicalize(&p).unwrap_or_else(|_| p))
+        .map_err(|e| t(&format!("无法定位当前可执行文件: {}", e), &format!("Cannot locate current executable: {}", e)))?;
+    let tmp = exe.with_extension("si-new");
+    fs::write(&tmp, &bytes).map_err(|e| t(&format!("写入失败: {}（需要目录可写）", e), &format!("Write failed: {} (directory must be writable)", e)))?;
+    use std::os::unix::fs::PermissionsExt;
+    let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755));
+    fs::rename(&tmp, &exe).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        t(&format!("替换失败: {}", e), &format!("Replace failed: {}", e))
+    })?;
+    Ok(t(&format!("已更新到 {}，重启 si 生效", tag), &format!("Updated to {}, restart si to take effect", tag)))
+}
+
+/// 请求 URL 并测量总耗时，成功返回 (秒, 字节)
+fn probe_url(url: &str, timeout: Duration) -> Option<(f64, Vec<u8>)> {
+    let t0 = Instant::now();
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(4))
+        .timeout_read(timeout)
+        .build();
+    let resp = agent.get(url).set("User-Agent", "si-agent/1.0").call().ok()?;
+    let mut buf = Vec::new();
+    resp.into_reader().read_to_end(&mut buf).ok()?;
+    Some((t0.elapsed().as_secs_f64(), buf))
+}
+
+fn fetch_url(url: &str) -> Option<Vec<u8>> {
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(10))
+        .timeout_read(Duration::from_secs(120))
+        .build();
+    let resp = agent.get(url).set("User-Agent", "si-agent/1.0").call().ok()?;
+    let mut buf = Vec::new();
+    resp.into_reader().read_to_end(&mut buf).ok()?;
+    if buf.is_empty() {
+        None
+    } else {
+        Some(buf)
+    }
 }
 
 // ---------- REPL ----------
@@ -2630,8 +3078,8 @@ fn repl(cfg: &mut Config, mut messages: Vec<Value>) {
         match rustyline::Editor::<SiHelper, rustyline::history::DefaultHistory>::new() {
             Ok(mut rl) => {
                 rl.set_helper(Some(SiHelper));
-                let prompt = format!("\x1b[36m你 ❯ \x1b[0m");
                 loop {
+                    let prompt = format!("\x1b[36m{} ❯ \x1b[0m", t("你", "you"));
                     match rl.readline(&prompt) {
                         Ok(line) => {
                             let line = line.trim().to_string();
@@ -2657,7 +3105,7 @@ fn repl(cfg: &mut Config, mut messages: Vec<Value>) {
                             break;
                         }
                         Err(e) => {
-                            println!("{}", tc(RED, &format!("读取输入失败: {}", e)));
+                            println!("{}", tc(RED, &t(&format!("读取输入失败: {}", e), &format!("Failed to read input: {}", e))));
                             break;
                         }
                     }
@@ -2665,7 +3113,7 @@ fn repl(cfg: &mut Config, mut messages: Vec<Value>) {
                 drop(rl);
             }
             Err(e) => {
-                println!("{}", tc(RED, &format!("初始化行编辑器失败: {}", e)));
+                println!("{}", tc(RED, &t(&format!("初始化行编辑器失败: {}", e), &format!("Failed to init line editor: {}", e))));
                 return;
             }
         }
@@ -2673,7 +3121,7 @@ fn repl(cfg: &mut Config, mut messages: Vec<Value>) {
         let stdin = std::io::stdin();
         let mut reader = BufReader::new(stdin.lock());
         loop {
-            print!("你 ❯ ");
+            print!("{} ❯ ", t("你", "you"));
             let _ = std::io::stdout().flush();
             let mut line = String::new();
             match reader.read_line(&mut line) {
@@ -2707,17 +3155,23 @@ fn repl(cfg: &mut Config, mut messages: Vec<Value>) {
     }
     let turns = messages.iter().filter(|m| m["role"] == "user").count();
     save_session(&messages);
-    println!("{}", tc(DIM, &format!("已保存 {} 轮对话 · si -c 可继续", turns)));
+    println!(
+        "{}",
+        tc(DIM, &t(&format!("已保存 {} 轮对话 · si -c 可继续", turns), &format!("Saved {} turns · si -c to continue", turns)))
+    );
 }
 
 // ---------- 入口 ----------
-const USAGE: &str = "usage: si [-h] [-c] [-m MODEL] [--base-url BASE_URL] [--models] [--jobs]
-              [--logs ID] [--kill ID] [prompt]
-
-si — 终端 agent（工具: bash + bing 搜索 + 文件读写，支持后台任务，模型经 magpie 接入）";
+fn usage() -> String {
+    t(
+        "usage: si [-h] [-c] [-m MODEL] [--base-url BASE_URL] [--models] [--jobs]\n              [--logs ID] [--kill ID] [--update] [prompt]\n\nsi — 终端 agent（工具: bash + bing 搜索 + 文件读写，支持后台任务与自更新）",
+        "usage: si [-h] [-c] [-m MODEL] [--base-url BASE_URL] [--models] [--jobs]\n              [--logs ID] [--kill ID] [--update] [prompt]\n\nsi — terminal agent (tools: bash + bing search + file IO, background tasks, self-update)",
+    )
+}
 
 fn main() {
     setup_signals();
+    let mut cfg = load_cfg();
     let args: Vec<String> = env::args().skip(1).collect();
     let mut prompt: Option<String> = None;
     let mut cont = false;
@@ -2725,6 +3179,7 @@ fn main() {
     let mut base_url: Option<String> = None;
     let mut models_flag = false;
     let mut jobs_flag = false;
+    let mut update_flag = false;
     let mut logs: Option<String> = None;
     let mut kill: Option<String> = None;
     let mut i = 0;
@@ -2732,7 +3187,11 @@ fn main() {
         let a = &args[i];
         match a.as_str() {
             "-h" | "--help" => {
-                println!("{}", USAGE);
+                println!("{}", usage());
+                return;
+            }
+            "--version" => {
+                println!("si v{}", SI_VERSION);
                 return;
             }
             "-c" | "--continue" => cont = true,
@@ -2754,6 +3213,7 @@ fn main() {
             }
             "--models" => models_flag = true,
             "--jobs" => jobs_flag = true,
+            "--update" => update_flag = true,
             "--logs" => {
                 i += 1;
                 if i >= args.len() {
@@ -2785,7 +3245,6 @@ fn main() {
         }
         i += 1;
     }
-    let mut cfg = load_cfg();
     if let Some(m) = model {
         cfg.model = m;
     }
@@ -2798,6 +3257,16 @@ fn main() {
     }
     if jobs_flag {
         cmd_jobs();
+        return;
+    }
+    if update_flag {
+        match update_self() {
+            Ok(msg) => println!("{}", tc(GREEN, &msg)),
+            Err(e) => {
+                println!("{}", tc(RED, &e));
+                std::process::exit(1);
+            }
+        }
         return;
     }
     if let Some(id) = logs {
@@ -2814,7 +3283,7 @@ fn main() {
             .and_then(|t| serde_json::from_str::<Vec<Value>>(&t).ok());
         let messages = match messages {
             Some(m) => {
-                println!("{}", tc(DIM, "已恢复上次会话"));
+                println!("{}", tc(DIM, &t("已恢复上次会话", "Last session restored")));
                 m
             }
             None => vec![system_msg()],
@@ -2943,6 +3412,22 @@ mod tests {
         assert!(r.contains("▶ 2. 步骤二"));
         assert!(r.contains("○ 3. 步骤三"));
         todos().lock().unwrap().clear();
+    }
+
+    #[test]
+    fn pick_asset_prefers_linux() {
+        let v = serde_json::json!({
+            "tag_name": "v0.3.0",
+            "assets": [
+                {"name": "si-windows-x86_64.exe", "browser_download_url": "https://gh/x/si-windows-x86_64.exe"},
+                {"name": "si-linux-x86_64", "browser_download_url": "https://gh/x/si-linux-x86_64"}
+            ]
+        });
+        let (tag, url) = pick_asset(&v).unwrap();
+        assert_eq!(tag, "v0.3.0");
+        assert_eq!(url, "https://gh/x/si-linux-x86_64");
+        assert_eq!(with_mirror("https://gh-proxy.com/", &url), "https://gh-proxy.com/https://gh/x/si-linux-x86_64");
+        assert_eq!(with_mirror("", &url), url);
     }
 
     #[test]
