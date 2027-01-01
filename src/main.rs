@@ -4589,36 +4589,16 @@ fn onebot_login(api: &str, token: &str) -> Option<u64> {
 }
 
 fn print_qr(png: &Path) {
-    if is_tty(FD_STDOUT) {
-        let ok = Command::new("chafa")
-            .args([
-                "--format",
-                "symbols",
-                "--symbols",
-                "block",
-                "--colors",
-                "2",
-                "--size",
-                "41x21",
-            ])
-            .arg(png)
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
-        if ok {
-            return;
-        }
-    }
     println!(
         "{}",
         t(
-            &format!("二维码图片: {}", png.display()),
-            &format!("QR image: {}", png.display())
+            &format!("二维码图片: {}（用手机 QQ 扫码）", png.display()),
+            &format!("QR image: {} (scan with mobile QQ)", png.display())
         )
     );
 }
 
-/// 等扫码：二维码文件一变就重新渲染，登录成功返回 QQ 号
+/// 等扫码：二维码刷新时给出新文件路径，登录成功返回 QQ 号
 fn wait_qq_login(root: &Path, api: &str, token: &str, secs: u64) -> Option<u64> {
     let qr = napcat_qr_path(root);
     let mut shown: Option<SystemTime> = None;
@@ -4629,14 +4609,23 @@ fn wait_qq_login(root: &Path, api: &str, token: &str, secs: u64) -> Option<u64> 
         }
         let mt = fs::metadata(&qr).ok().and_then(|m| m.modified().ok());
         if mt.is_some() && mt != shown {
+            let first = shown.is_none();
             shown = mt;
             println!(
                 "{}",
                 tc(
                     CYAN,
                     &t(
-                        "请用手机 QQ 扫码登录（二维码每两分钟自动刷新）",
-                        "Scan with mobile QQ to sign in (QR refreshes every ~2 min)"
+                        if first {
+                            "请用手机 QQ 扫码登录（二维码过期会自动刷新，只提示路径）"
+                        } else {
+                            "二维码已刷新"
+                        },
+                        if first {
+                            "Scan with mobile QQ to sign in (QR refreshes automatically; path shown once)"
+                        } else {
+                            "QR code refreshed"
+                        }
                     )
                 )
             );

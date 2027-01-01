@@ -118,7 +118,7 @@ si --qq
 它会依次完成：
 
 1. 确保 `napcat.service` 已启动；
-2. 把 NapCat 不断刷新的登录二维码用 `chafa` 直接渲染在终端里，手机 QQ 扫码即可（二维码约每两分钟自动刷新，终端会跟着重画）；
+2. 打印 NapCat 登录二维码的文件路径（默认 `~/napcat/qq/resources/app/napcat/cache/qrcode.png`），用手机 QQ 扫码即可；二维码过期会自动刷新，终端只提示“已刷新”，不在终端画二维码；
 3. 登录成功后从 `onebot11_<uin>.json` 读出 OneBot HTTP 地址与 token，写进 `~/.config/si/config.json`；
 4. 自动往 NapCat 配置里加一条 `si-gateway` 上报地址（`http://127.0.0.1:8787/onebot`）并重启 NapCat 生效；
 5. 生成 `~/.config/systemd/user/si-gateway.service`，`enable + restart`，实现**开机自启**。
