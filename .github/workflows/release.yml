@@ -24,6 +24,9 @@ jobs:
           - asset: si-macos-aarch64
             runner: macos-14
             target: aarch64-apple-darwin
+          - asset: si-windows-x86_64.exe
+            runner: windows-latest
+            target: x86_64-pc-windows-msvc
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
@@ -43,13 +46,18 @@ jobs:
             export "CC_$(echo "$tgt" | tr '-' '_')=musl-gcc"
           fi
           cargo build --release --target "$tgt"
-          mkdir -p dist
-          cp "target/$tgt/release/si" "dist/${{ matrix.asset }}"
-          chmod +x "dist/${{ matrix.asset }}"
-          mkdir -p pkg
-          cp "dist/${{ matrix.asset }}" pkg/si
-          cp install.sh pkg/install.sh
-          tar -C pkg -czf "dist/${{ matrix.asset }}.tar.gz" si install.sh
+          mkdir -p dist pkg
+          exe="target/$tgt/release/si"
+          [ -f "$exe" ] || exe="$exe.exe"
+          cp "$exe" "dist/${{ matrix.asset }}"
+          chmod +x "dist/${{ matrix.asset }}" 2>/dev/null || true
+          case "$exe" in
+            *.exe) bin="si.exe" ;;
+            *) bin="si" ;;
+          esac
+          cp "$exe" "pkg/$bin"
+          cp install.sh install.ps1 pkg/
+          tar -C pkg -czf "dist/${{ matrix.asset }}.tar.gz" "$bin" install.sh install.ps1
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.asset }}
@@ -71,11 +79,11 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          cp install.sh dist/install.sh
+          cp install.sh install.ps1 dist/
           if gh release view "${{ github.ref_name }}" >/dev/null 2>&1; then
             gh release upload "${{ github.ref_name }}" dist/* --clobber
           else
             gh release create "${{ github.ref_name }}" dist/* \
               --title "si ${{ github.ref_name }}" \
-              --notes "多平台预编译二进制 (Linux/macOS x86_64/aarch64) + install.sh 一键安装"
+              --notes "多平台预编译二进制 (Linux/macOS/Windows) + install.sh / install.ps1 一键安装"
           fi

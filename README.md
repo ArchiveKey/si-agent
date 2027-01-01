@@ -21,6 +21,8 @@ Rust 实现，核心逻辑在 `src/main.rs`，编译产物是单个可执行文�
 - **多语言**：界面支持中文 / English（`lang` 设置或 `SI_LANG` 环境变量），菜单、提示符、帮助、状态输出随语言切换
 - **设置**：`/settings` 打开全屏设置界面，选中项按 Enter 打开选项列表交互选择（语言、开/关、max_tokens 预设、模型列表），也可自定义输入；或 `/settings <项> <值>` 直接修改并持久保存
 - **自更新**：`si --update` 或 `/update` 检查 GitHub Release 新版本，自动对多个 GitHub 镜像测速并选最快下载替换自身
+- **多平台**：Linux / macOS / Windows 预编译，GitHub Actions 自动构建发布，`install.sh` / `install.ps1` 一键安装
+- **会话管理**：每段会话自动归档到 `~/.local/share/si/sessions/`，`/sessions` 打开全屏交互列表选择/切换/删除历史会话，`/new` 归档当前会话并开新会话
 
 ## 安装
 
@@ -37,7 +39,14 @@ curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/ArchiveKey/si-
 curl -fsSL https://ghfast.top/https://raw.githubusercontent.com/ArchiveKey/si-agent/main/install.sh | sh
 ```
 
-可选环境变量：`SI_INSTALL_DIR`（默认 `~/.local/bin`）、`SI_VERSION`（默认 `latest`）。
+Windows（PowerShell）：
+
+```powershell
+irm https://raw.githubusercontent.com/ArchiveKey/si-agent/main/install.ps1 | iex
+# 国内镜像：irm https://gh-proxy.com/https://raw.githubusercontent.com/ArchiveKey/si-agent/main/install.ps1 | iex
+```
+
+可选环境变量：`SI_INSTALL_DIR`（默认 `~/.local/bin`；Windows 默认 `%LOCALAPPDATA%\si`）、`SI_VERSION`（默认 `latest`）。
 安装后 `si --update` 会按当前系统和架构自动匹配对应 Release 资产并更新。
 
 支持的平台（Release 提供原始二进制和 `.tar.gz` 安装包）：
@@ -48,6 +57,7 @@ curl -fsSL https://ghfast.top/https://raw.githubusercontent.com/ArchiveKey/si-ag
 | Linux | aarch64 | `si-linux-aarch64` |
 | macOS | x86_64 | `si-macos-x86_64` |
 | macOS | aarch64 | `si-macos-aarch64` |
+| Windows | x86_64 | `si-windows-x86_64.exe` |
 
 从源码构建：
 
@@ -87,6 +97,8 @@ si --version           # 显示版本
 | `/think [on\|off]` | 查看上一轮思考过程全文 / 开关实时显示（Cline 式：流式显示，显示完自动收起为一行摘要） |
 | `/jobs` `/logs <id> [n]` `/kill <id>` | 管理后台任务 |
 | `/clear` `/resume` `/exit` | 会话管理 |
+| `/sessions` | 交互式会话管理：↑↓ 选择/切换已保存会话，Enter 打开，`d` 删除归档 |
+| `/new` | 归档当前会话并开始新会话（旧会话可在 `/sessions` 中找回） |
 
 ## 配置
 

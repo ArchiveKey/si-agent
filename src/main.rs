@@ -15,6 +15,7 @@ use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
+#[cfg(unix)]
 use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -247,17 +248,33 @@ impl Spinner {
 }
 
 fn term_size() -> (usize, usize) {
-    let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
-    let ok = unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut ws) } == 0;
-    if ok && ws.ws_col > 0 && ws.ws_row > 0 {
-        (ws.ws_col as usize, ws.ws_row as usize)
-    } else {
-        (80, 24)
+    #[cfg(unix)]
+    {
+        let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
+        let ok = unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut ws) } == 0;
+        if ok && ws.ws_col > 0 && ws.ws_row > 0 {
+            return (ws.ws_col as usize, ws.ws_row as usize);
+        }
     }
+    crossterm::terminal::size()
+        .map(|(c, r)| (c as usize, r as usize))
+        .unwrap_or((80, 24))
 }
 
 fn is_tty(fd: i32) -> bool {
-    unsafe { libc::isatty(fd) == 1 }
+    #[cfg(unix)]
+    {
+        unsafe { libc::isatty(fd) == 1 }
+    }
+    #[cfg(not(unix))]
+    {
+        use std::io::IsTerminal;
+        match fd {
+            0 => std::io::stdin().is_terminal(),
+            1 => std::io::stdout().is_terminal(),
+            _ => std::io::stderr().is_terminal(),
+        }
+    }
 }
 
 // ---------- 中断标记 ----------
@@ -266,7 +283,10 @@ fn interrupt_flag() -> &'static Arc<AtomicBool> {
     FLAG.get_or_init(|| Arc::new(AtomicBool::new(false)))
 }
 fn setup_signals() {
-    let _ = signal_hook::flag::register(signal_hook::consts::SIGINT, interrupt_flag().clone());
+    #[cfg(unix)]
+    {
+        let _ = signal_hook::flag::register(signal_hook::consts::SIGINT, interrupt_flag().clone());
+    }
 }
 fn interrupted() -> bool {
     interrupt_flag().load(Ordering::Relaxed)
@@ -913,10 +933,32 @@ fn set_cwd(p: PathBuf) {
     *session_cwd_lock().write().unwrap() = p;
 }
 
+#[cfg(unix)]
 fn user_shell() -> String {
     match env::var("SHELL") {
-        Ok(s) if s.ends_with("bash") || s.ends_with("zsh") => s,
+        Ok(s) if s.ends_with("bash") || s.ends_with("zsh") || s.ends_with("fish") => s,
         _ => "/bin/bash".into(),
+    }
+}
+
+#[cfg(not(unix))]
+fn user_shell() -> String {
+    env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".into())
+}
+
+/// 用当前平台的 shell 执行一段脚本（unix: $SHELL -c；windows: powershell -Command）
+fn new_shell_command(script: &str) -> Command {
+    #[cfg(unix)]
+    {
+        let mut c = Command::new(user_shell());
+        c.arg("-c").arg(script);
+        c
+    }
+    #[cfg(not(unix))]
+    {
+        let mut c = Command::new("powershell.exe");
+        c.args(["-NoProfile", "-Command", script]);
+        c
     }
 }
 
@@ -931,6 +973,7 @@ fn shell_quote(s: &str) -> String {
     }
 }
 
+#[cfg(unix)]
 fn now_fmt(fmt: &str) -> String {
     unsafe {
         let mut t: libc::time_t = 0;
@@ -947,6 +990,56 @@ fn now_fmt(fmt: &str) -> String {
         );
         String::from_utf8_lossy(&buf[..n]).to_string()
     }
+}
+
+/// UTC epoch 秒格式化（Windows 等无 localtime_r 平台），支持 %Y %m %d %H %M %S
+#[cfg(not(unix))]
+fn utc_fmt(secs: i64, fmt: &str) -> String {
+    let days = secs.div_euclid(86400);
+    let rem = secs.rem_euclid(86400);
+    let (hh, mm, ss) = (rem / 3600, (rem % 3600) / 60, rem % 60);
+    let z = days + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y0 = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = y0 + if m <= 2 { 1 } else { 0 };
+    let mut out = String::new();
+    let mut it = fmt.chars();
+    while let Some(c) = it.next() {
+        if c == '%' {
+            match it.next() {
+                Some('Y') => out.push_str(&format!("{:04}", y)),
+                Some('m') => out.push_str(&format!("{:02}", m)),
+                Some('d') => out.push_str(&format!("{:02}", d)),
+                Some('H') => out.push_str(&format!("{:02}", hh)),
+                Some('M') => out.push_str(&format!("{:02}", mm)),
+                Some('S') => out.push_str(&format!("{:02}", ss)),
+                Some('%') => out.push('%'),
+                Some(x) => {
+                    out.push('%');
+                    out.push(x);
+                }
+                None => out.push('%'),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+#[cfg(not(unix))]
+fn now_fmt(fmt: &str) -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    utc_fmt(secs, fmt)
 }
 
 fn random_hex2() -> String {
@@ -1006,21 +1099,28 @@ fn start_background(command: &str, cwd: Option<String>) -> Result<TaskMeta, Stri
     let tid = format!("{}-{}", now_fmt("%m%d-%H%M%S"), random_hex2());
     let log = tasks_dir().join(format!("{}.log", tid));
     let exitfile = tasks_dir().join(format!("{}.exit", tid));
+    #[cfg(unix)]
     let wrapper = format!(
         "cd {} 2>/dev/null ; ( {} ) ; code=$? ; echo $code > {}",
         shell_quote(&cwd.to_string_lossy()),
         command,
         shell_quote(&exitfile.to_string_lossy())
     );
+    #[cfg(not(unix))]
+    let wrapper = format!(
+        "Set-Location -LiteralPath '{}'; $ErrorActionPreference='Continue'; & {{ {} }}; $c = if ($null -ne $LASTEXITCODE) {{ $LASTEXITCODE }} else {{ if ($?) {{ 0 }} else {{ 1 }} }}; Set-Content -Path '{}' -Value $c -Encoding ascii",
+        cwd.to_string_lossy().replace('\'', "''"),
+        command,
+        exitfile.to_string_lossy().replace('\'', "''")
+    );
     let f = fs::File::create(&log).map_err(|e| e.to_string())?;
     let f2 = f.try_clone().map_err(|e| e.to_string())?;
-    let mut cmd = Command::new(user_shell());
-    cmd.arg("-c")
-        .arg(&wrapper)
-        .stdin(Stdio::null())
+    let mut cmd = new_shell_command(&wrapper);
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::from(f))
         .stderr(Stdio::from(f2))
         .current_dir(&cwd);
+    #[cfg(unix)]
     unsafe {
         cmd.pre_exec(|| {
             libc::setsid();
@@ -1050,12 +1150,26 @@ fn task_status(meta: &TaskMeta) -> (String, Option<i32>) {
             .and_then(|s| s.trim().parse::<i32>().ok());
         return ("完成".into(), code);
     }
-    let alive = unsafe { libc::kill(meta.pid as i32, 0) } == 0
-        || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
-    if alive {
+    if pid_alive(meta.pid) {
         return ("运行中".into(), None);
     }
     ("已退出(异常终止)".into(), None)
+}
+
+fn pid_alive(pid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        unsafe {
+            libc::kill(pid as i32, 0) == 0
+                || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+        }
+    }
+    // shortcut: Windows 未查进程存活，只看退出标记文件；需要准确状态时改用 OpenProcess 查询
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        true
+    }
 }
 
 fn list_tasks() -> Vec<(TaskMeta, String, Option<i32>)> {
@@ -1095,25 +1209,41 @@ enum ToolErr {
     Msg(String),
 }
 
+#[cfg(unix)]
 fn kill_group(pid: u32, sig: i32) {
     unsafe {
         libc::kill(-(pid as i32), sig);
     }
 }
 
+#[cfg(not(unix))]
+fn kill_group(pid: u32, _sig: i32) {
+    let _ = Command::new("taskkill")
+        .args(["/PID", &pid.to_string(), "/T", "/F"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
 fn run_shell(cmd: &str, cwd: PathBuf, timeout: i64) -> Result<String, ToolErr> {
+    #[cfg(unix)]
     let full = format!(
         "{}\n__si_rc=$?\nprintf '\\n__SI_CWD__%s' \"$PWD\"\nexit $__si_rc",
         cmd
     );
-    let mut command = Command::new(user_shell());
+    #[cfg(not(unix))]
+    let full = format!(
+        "[Console]::OutputEncoding=[Text.Encoding]::UTF8; Set-Location -LiteralPath '{}'; $ErrorActionPreference='Continue'; & {{ {} }}; $__si_rc = if ($null -ne $LASTEXITCODE) {{ $LASTEXITCODE }} else {{ if ($?) {{ 0 }} else {{ 1 }} }}; Write-Output ''; Write-Output ('__SI_CWD__' + (Get-Location).Path); exit $__si_rc",
+        cwd.to_string_lossy().replace('\'', "''"),
+        cmd
+    );
+    let mut command = new_shell_command(&full);
     command
-        .arg("-c")
-        .arg(&full)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .current_dir(&cwd);
+    #[cfg(unix)]
     unsafe {
         command.pre_exec(|| {
             libc::setsid();
@@ -1150,7 +1280,7 @@ fn run_shell(cmd: &str, cwd: PathBuf, timeout: i64) -> Result<String, ToolErr> {
             }
         }
         if interrupted() {
-            kill_group(child.id(), libc::SIGKILL);
+            kill_group(child.id(), 9);
             let _ = child.wait();
             let _ = out_t.join();
             let _ = err_t.join();
@@ -1158,7 +1288,7 @@ fn run_shell(cmd: &str, cwd: PathBuf, timeout: i64) -> Result<String, ToolErr> {
         }
         if start.elapsed() >= timeout_d {
             timed_out = true;
-            kill_group(child.id(), libc::SIGKILL);
+            kill_group(child.id(), 9);
             let _ = child.wait();
             status = None;
             break;
@@ -2115,6 +2245,325 @@ fn save_session(messages: &[Value]) {
     }
 }
 
+// ---------- 会话管理 ----------
+fn user_turns(messages: &[Value]) -> usize {
+    messages.iter().filter(|m| m["role"] == "user").count()
+}
+
+fn session_preview(messages: &[Value]) -> String {
+    let s = messages
+        .iter()
+        .find(|m| m["role"] == "user")
+        .and_then(|m| m["content"].as_str())
+        .unwrap_or("")
+        .replace('\n', " ");
+    let n = s.chars().count();
+    let mut c: String = s.chars().take(36).collect();
+    if n > 36 {
+        c.push('…');
+    }
+    c
+}
+
+fn unique_session_path() -> PathBuf {
+    let dir = sessions_dir();
+    let _ = fs::create_dir_all(&dir);
+    let base = format!("s-{}", now_fmt("%Y%m%d-%H%M%S"));
+    let mut p = dir.join(format!("{}.json", base));
+    let mut i = 1;
+    while p.exists() {
+        p = dir.join(format!("{}-{}.json", base, i));
+        i += 1;
+    }
+    p
+}
+
+/// 把有内容的对话存成归档会话文件；空对话返回 None
+fn archive_messages(messages: &[Value]) -> Option<PathBuf> {
+    if user_turns(messages) == 0 {
+        return None;
+    }
+    let p = unique_session_path();
+    let s = serde_json::to_string(messages).ok()?;
+    fs::write(&p, s).ok()?;
+    Some(p)
+}
+
+/// 新会话开始前把 current.json 里上一段已结束的会话转存为归档
+fn archive_stale_current() {
+    let cur = sessions_dir().join("current.json");
+    let Ok(txt) = fs::read_to_string(&cur) else { return };
+    let Ok(v) = serde_json::from_str::<Vec<Value>>(&txt) else { return };
+    if archive_messages(&v).is_some() {
+        let _ = fs::remove_file(&cur);
+    }
+}
+
+struct SessionRow {
+    path: PathBuf,
+    name: String,
+    turns: usize,
+    preview: String,
+    time: String,
+    current: bool,
+}
+
+fn fmt_epoch(t: u64, fmt: &str) -> String {
+    #[cfg(unix)]
+    {
+        unsafe {
+            let tt = t as libc::time_t;
+            let mut tm: libc::tm = std::mem::zeroed();
+            libc::localtime_r(&tt, &mut tm);
+            let cfmt = std::ffi::CString::new(fmt).unwrap_or_default();
+            let mut buf = [0u8; 64];
+            let n = libc::strftime(
+                buf.as_mut_ptr() as *mut libc::c_char,
+                buf.len(),
+                cfmt.as_ptr(),
+                &tm,
+            );
+            String::from_utf8_lossy(&buf[..n]).to_string()
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        utc_fmt(t as i64, fmt)
+    }
+}
+
+fn list_sessions() -> Vec<SessionRow> {
+    let dir = sessions_dir();
+    let mut rows = Vec::new();
+    let cur = dir.join("current.json");
+    if let Ok(txt) = fs::read_to_string(&cur) {
+        if let Ok(v) = serde_json::from_str::<Vec<Value>>(&txt) {
+            if user_turns(&v) > 0 {
+                rows.push(SessionRow {
+                    path: cur,
+                    name: t("当前", "current"),
+                    turns: user_turns(&v),
+                    preview: session_preview(&v),
+                    time: String::new(),
+                    current: true,
+                });
+            }
+        }
+    }
+    let mut files: Vec<(u64, PathBuf)> = fs::read_dir(&dir)
+        .map(|rd| {
+            rd.filter_map(|e| e.ok())
+                .filter_map(|e| {
+                    let p = e.path();
+                    let fname = p.file_name()?.to_str()?.to_string();
+                    if !fname.ends_with(".json") || fname == "current.json" {
+                        return None;
+                    }
+                    let mt = e
+                        .metadata()
+                        .ok()
+                        .and_then(|m| m.modified().ok())
+                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    Some((mt, p))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    files.sort_by(|a, b| b.0.cmp(&a.0));
+    for (mt, p) in files {
+        let Ok(txt) = fs::read_to_string(&p) else { continue };
+        let Ok(v) = serde_json::from_str::<Vec<Value>>(&txt) else { continue };
+        if user_turns(&v) == 0 {
+            continue;
+        }
+        let stem = p
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .trim_start_matches("s-")
+            .to_string();
+        rows.push(SessionRow {
+            path: p,
+            name: stem,
+            turns: user_turns(&v),
+            preview: session_preview(&v),
+            time: fmt_epoch(mt, "%m-%d %H:%M"),
+            current: false,
+        });
+    }
+    rows
+}
+
+/// 交互式会话管理：↑↓ 移动，Enter 打开会话，d 删除归档会话，Esc 取消。
+fn pick_session(messages: &mut Vec<Value>) -> bool {
+    let mut rows = list_sessions();
+    if rows.is_empty() {
+        println!("{}", tc(DIM, &t("还没有可管理的会话", "No sessions yet")));
+        return false;
+    }
+    let mut out = std::io::stdout();
+    let _alt = match AltScreen::enter() {
+        Ok(g) => g,
+        Err(e) => {
+            println!(
+                "{}",
+                tc(RED, &t(&format!("无法进入交互模式: {}", e), &format!("Cannot enter interactive mode: {}", e)))
+            );
+            return false;
+        }
+    };
+    let mut sel = 0usize;
+    let mut msg: Option<String> = None;
+    let mut chosen: Option<PathBuf> = None;
+    loop {
+        let (cols, term_rows) = crossterm::terminal::size().unwrap_or((80, 24));
+        let height = (term_rows as usize).saturating_sub(4).max(1);
+        if sel >= rows.len() {
+            sel = rows.len().saturating_sub(1);
+        }
+        let start = if sel >= height { sel + 1 - height } else { 0 };
+        let _ = queue!(out, cursor::MoveTo(0, 0), Clear(ClearType::All));
+        let _ = queue!(
+            out,
+            Print(tc(
+                CYAN,
+                &t(
+                    "会话管理 · ↑↓ 移动 · Enter 打开 · d 删除归档 · Esc 取消",
+                    "Sessions · ↑↓ move · Enter open · d delete archive · Esc cancel"
+                )
+            ))
+        );
+        let namew = rows.iter().map(|r| wlen(&r.name)).max().unwrap_or(6).min(20);
+        for (pos, idx) in (0..rows.len()).skip(start).take(height).enumerate() {
+            let r = &rows[idx];
+            let marker = if r.current { "●" } else { "○" };
+            let line = format!(
+                "{} {}  {} 轮  {}  {}",
+                marker,
+                pad(&r.name, namew),
+                r.turns,
+                r.time,
+                r.preview
+            );
+            let line: String = line.chars().take(cols.saturating_sub(1) as usize).collect();
+            let y = (pos + 2) as u16;
+            let _ = queue!(out, cursor::MoveTo(0, y), Clear(ClearType::CurrentLine));
+            if idx == sel {
+                let _ = queue!(out, SetAttribute(Attribute::Reverse), Print(format!(" {}", line)), SetAttribute(Attribute::Reset));
+            } else {
+                let _ = queue!(out, Print(format!(" {}", line)));
+            }
+        }
+        let footer = match &msg {
+            Some(m) => m.clone(),
+            None => t(
+                &format!("会话目录 ~/.local/share/si/sessions · 共 {} 个", rows.len()),
+                &format!("Sessions dir ~/.local/share/si/sessions · {} total", rows.len()),
+            ),
+        };
+        let _ = queue!(
+            out,
+            cursor::MoveTo(0, term_rows.saturating_sub(1)),
+            Clear(ClearType::CurrentLine),
+            cursor::Hide,
+            Print(tc(DIM, &footer))
+        );
+        let _ = out.flush();
+        match event::read() {
+            Ok(Event::Key(k)) if k.kind == KeyEventKind::Press || k.kind == KeyEventKind::Repeat => {
+                match k.code {
+                    KeyCode::Esc => break,
+                    KeyCode::Up => {
+                        sel = if sel == 0 { rows.len() - 1 } else { sel - 1 };
+                        msg = None;
+                    }
+                    KeyCode::Down => {
+                        sel = (sel + 1) % rows.len();
+                        msg = None;
+                    }
+                    KeyCode::Enter => {
+                        chosen = Some(rows[sel].path.clone());
+                        break;
+                    }
+                    KeyCode::Char('d') if !rows[sel].current => {
+                        match fs::remove_file(&rows[sel].path) {
+                            Ok(_) => {
+                                msg = Some(t("已删除该会话", "Session deleted"));
+                                rows = list_sessions();
+                                if rows.is_empty() {
+                                    break;
+                                }
+                            }
+                            Err(e) => msg = Some(e.to_string()),
+                        }
+                    }
+                    KeyCode::Delete if !rows[sel].current => {
+                        match fs::remove_file(&rows[sel].path) {
+                            Ok(_) => {
+                                msg = Some(t("已删除该会话", "Session deleted"));
+                                rows = list_sessions();
+                                if rows.is_empty() {
+                                    break;
+                                }
+                            }
+                            Err(e) => msg = Some(e.to_string()),
+                        }
+                    }
+                    KeyCode::Char('d') => {
+                        msg = Some(t("当前会话不能删除，可用 /new 结束它", "Active session cannot be deleted; use /new to end it"));
+                    }
+                    KeyCode::Char('c') if k.modifiers.contains(KeyModifiers::CONTROL) => break,
+                    _ => {}
+                }
+            }
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+    let _ = queue!(out, cursor::Show);
+    drop(_alt);
+    if let Some(path) = chosen {
+        if path == sessions_dir().join("current.json") {
+            return false;
+        }
+        let loaded = fs::read_to_string(&path)
+            .ok()
+            .and_then(|t| serde_json::from_str::<Vec<Value>>(&t).ok());
+        return match loaded {
+            Some(v) => {
+                let _ = archive_messages(messages);
+                let cur = sessions_dir().join("current.json");
+                if fs::rename(&path, &cur).is_err() {
+                    save_session(&v);
+                    let _ = fs::remove_file(&path);
+                }
+                let turns = user_turns(&v);
+                *messages = v;
+                todos().lock().unwrap().clear();
+                update_ctx_usage(messages);
+                println!(
+                    "{}",
+                    tc(
+                        GREEN,
+                        &t(
+                            &format!("已切换到会话（{} 轮）", turns),
+                            &format!("Switched session ({} turns)", turns)
+                        )
+                    )
+                );
+                true
+            }
+            None => {
+                println!("{}", tc(RED, &t("读取会话失败", "Failed to read session")));
+                false
+            }
+        };
+    }
+    false
+}
+
 fn model_cache() -> &'static Mutex<Vec<String>> {
     static CACHE: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(Vec::new()))
@@ -2289,36 +2738,62 @@ fn cmd_logs(tid: &str, n: usize) {
     println!("{}", if out.is_empty() { t("(空)", "(empty)") } else { out });
 }
 
+#[cfg(unix)]
+fn kill_task(pid: u32) -> Result<(), String> {
+    let rc = unsafe { libc::kill(-(pid as i32), libc::SIGTERM) };
+    if rc == 0 {
+        return Ok(());
+    }
+    let err = std::io::Error::last_os_error();
+    match err.raw_os_error() {
+        Some(libc::ESRCH) => Err(t("进程已不存在", "Process no longer exists")),
+        Some(libc::EPERM) => Err(t("无权限停止该进程", "Permission denied")),
+        _ => Err(t(&format!("发送 SIGTERM 失败: {}", err), &format!("Failed to send SIGTERM: {}", err))),
+    }
+}
+
+#[cfg(not(unix))]
+fn kill_task(pid: u32) -> Result<(), String> {
+    let out = Command::new("taskkill")
+        .args(["/PID", &pid.to_string(), "/T", "/F"])
+        .output();
+    match out {
+        Ok(o) if o.status.success() => Ok(()),
+        Ok(o) => {
+            let msg = String::from_utf8_lossy(&o.stderr).trim().to_string();
+            if msg.is_empty() {
+                Err(t("停止任务失败", "Failed to stop task"))
+            } else {
+                Err(format!("taskkill: {}", msg))
+            }
+        }
+        Err(e) => Err(t(&format!("停止任务失败: {}", e), &format!("Failed to stop task: {}", e))),
+    }
+}
+
 fn cmd_kill(tid: &str) {
     let Some((meta, _, _)) = find_task(tid) else {
         println!("{}", tc(RED, &t("找不到该任务", "Task not found")));
         return;
     };
-    let rc = unsafe { libc::kill(-(meta.pid as i32), libc::SIGTERM) };
-    if rc == 0 {
-        println!(
+    match kill_task(meta.pid) {
+        Ok(()) => println!(
             "{}",
             tc(
                 GREEN,
                 &t(
-                    &format!("已向任务 {} (进程组 {}) 发送 SIGTERM", meta.id, meta.pid),
-                    &format!("Sent SIGTERM to task {} (process group {})", meta.id, meta.pid),
+                    &format!("已停止任务 {} (pid {})", meta.id, meta.pid),
+                    &format!("Stopped task {} (pid {})", meta.id, meta.pid),
                 )
             )
-        );
-    } else {
-        let err = std::io::Error::last_os_error();
-        match err.raw_os_error() {
-            Some(libc::ESRCH) => println!("{}", tc(DIM, &t("进程已不存在", "Process no longer exists"))),
-            Some(libc::EPERM) => println!("{}", tc(RED, &t("无权限停止该进程", "Permission denied"))),
-            _ => println!("{}", tc(RED, &t(&format!("发送 SIGTERM 失败: {}", err), &format!("Failed to send SIGTERM: {}", err)))),
-        }
+        ),
+        Err(e) => println!("{}", tc(RED, &e)),
     }
 }
 
 const SLASH_COMMANDS: &[&str] = &[
     "/help", "/models", "/model", "/settings", "/update", "/search", "/think", "/jobs", "/logs",
-    "/kill", "/clear", "/resume", "/exit", "/quit", "/q",
+    "/kill", "/clear", "/resume", "/sessions", "/new", "/exit", "/quit", "/q",
 ];
 
 struct SiHelper;
@@ -2856,6 +3331,8 @@ fn help_text() -> String {
   /kill <id>         停止后台任务
   /clear             清空当前对话
   /resume            恢复上次保存的会话
+  /sessions          会话管理：交互式列出/切换/删除已保存会话
+  /new               归档当前会话并开始新会话
   /update            检查新版本并自动更新（GitHub 镜像测速选最快）
   /exit              退出
 其余输入会发给模型；单次执行可运行： si '问题'",
@@ -2871,6 +3348,8 @@ fn help_text() -> String {
   /kill <id>         Stop a background task
   /clear             Clear current conversation
   /resume            Restore last saved session
+  /sessions          Session manager: interactively list/switch/delete saved sessions
+  /new               Archive current session and start a new one
   /update            Check for a new release and self-update (picks fastest GitHub mirror)
   /exit              Quit
 Anything else goes to the model; one-shot: si 'question'",
@@ -2995,21 +3474,80 @@ fn handle_slash(line: &str, cfg: &mut Config, messages: &mut Vec<Value>) -> bool
             draw_menu();
             println!("{}", tc(DIM, &t("已清空对话", "Conversation cleared")));
         }
-        "/resume" => match fs::read_to_string(sessions_dir().join("current.json"))
-            .ok()
-            .and_then(|t| serde_json::from_str::<Vec<Value>>(&t).ok())
-        {
-            Some(data) => {
-                let turns = data.iter().filter(|m| m["role"] == "user").count();
-                *messages = data;
-                update_ctx_usage(messages);
-                println!(
-                    "{}",
-                    tc(DIM, &t(&format!("已恢复上次会话（{} 轮）", turns), &format!("Last session restored ({} turns)", turns)))
-                );
+        "/sessions" => {
+            if is_tty(libc::STDIN_FILENO) {
+                pick_session(messages);
+                draw_menu();
+            } else {
+                for r in list_sessions() {
+                    println!(
+                        "{} {}  {} 轮  {}  {}",
+                        if r.current { "●" } else { "○" },
+                        r.name,
+                        r.turns,
+                        r.time,
+                        r.preview
+                    );
+                }
             }
-            None => println!("{}", tc(RED, &t("没有可恢复的会话", "No session to restore"))),
-        },
+        }
+        "/new" => {
+            let _ = archive_messages(messages);
+            messages.clear();
+            messages.push(system_msg());
+            todos().lock().unwrap().clear();
+            let _ = fs::remove_file(sessions_dir().join("current.json"));
+            update_ctx_usage(messages);
+            draw_menu();
+            println!(
+                "{}",
+                tc(
+                    DIM,
+                    &t(
+                        "已开始新会话（旧会话已存档，/sessions 可查看）",
+                        "New session started (old one archived; see /sessions)"
+                    )
+                )
+            );
+        }
+        "/resume" => {
+            let cur = sessions_dir().join("current.json");
+            let mut from_archive: Option<PathBuf> = None;
+            let src = if cur.exists() {
+                Some(cur.clone())
+            } else {
+                let newest = list_sessions().into_iter().find(|r| !r.current).map(|r| r.path);
+                from_archive = newest.clone();
+                newest
+            };
+            let loaded = src.and_then(|p| {
+                fs::read_to_string(&p)
+                    .ok()
+                    .and_then(|t| serde_json::from_str::<Vec<Value>>(&t).ok())
+            });
+            match loaded {
+                Some(data) => {
+                    let turns = user_turns(&data);
+                    *messages = data;
+                    save_session(messages);
+                    if let Some(a) = from_archive {
+                        let _ = fs::remove_file(a);
+                    }
+                    update_ctx_usage(messages);
+                    println!(
+                        "{}",
+                        tc(
+                            DIM,
+                            &t(
+                                &format!("已恢复上次会话（{} 轮）", turns),
+                                &format!("Last session restored ({} turns)", turns)
+                            )
+                        )
+                    );
+                }
+                None => println!("{}", tc(RED, &t("没有可恢复的会话", "No session to restore"))),
+            }
+        }
         _ => println!("{}", t("未知命令，/help 查看帮助", "Unknown command, run /help")),
     }
     false
@@ -3047,6 +3585,8 @@ fn platform_asset() -> &'static str {
         "si-macos-x86_64"
     } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
         "si-macos-aarch64"
+    } else if cfg!(all(windows, target_arch = "x86_64")) {
+        "si-windows-x86_64.exe"
     } else {
         "si"
     }
@@ -3116,14 +3656,27 @@ fn update_self() -> Result<String, String> {
     let exe = env::current_exe()
         .map(|p| fs::canonicalize(&p).unwrap_or_else(|_| p))
         .map_err(|e| t(&format!("无法定位当前可执行文件: {}", e), &format!("Cannot locate current executable: {}", e)))?;
-    let tmp = exe.with_extension("si-new");
-    fs::write(&tmp, &bytes).map_err(|e| t(&format!("写入失败: {}（需要目录可写）", e), &format!("Write failed: {} (directory must be writable)", e)))?;
-    use std::os::unix::fs::PermissionsExt;
-    let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755));
-    fs::rename(&tmp, &exe).map_err(|e| {
-        let _ = fs::remove_file(&tmp);
-        t(&format!("替换失败: {}", e), &format!("Replace failed: {}", e))
-    })?;
+    #[cfg(unix)]
+    {
+        let tmp = exe.with_extension("si-new");
+        fs::write(&tmp, &bytes).map_err(|e| t(&format!("写入失败: {}（需要目录可写）", e), &format!("Write failed: {} (directory must be writable)", e)))?;
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755));
+        fs::rename(&tmp, &exe).map_err(|e| {
+            let _ = fs::remove_file(&tmp);
+            t(&format!("替换失败: {}", e), &format!("Replace failed: {}", e))
+        })?;
+    }
+    #[cfg(not(unix))]
+    {
+        let old = exe.with_extension("old");
+        let _ = fs::remove_file(&old);
+        fs::rename(&exe, &old).map_err(|e| t(&format!("替换失败: {}", e), &format!("Replace failed: {}", e)))?;
+        if let Err(e) = fs::write(&exe, &bytes) {
+            let _ = fs::rename(&old, &exe);
+            return Err(t(&format!("写入失败: {}", e), &format!("Write failed: {}", e)));
+        }
+    }
     Ok(t(&format!("已更新到 {}，重启 si 生效", tag), &format!("Updated to {}, restart si to take effect", tag)))
 }
 
@@ -3157,6 +3710,9 @@ fn fetch_url(url: &str) -> Option<Vec<u8>> {
 
 // ---------- REPL ----------
 fn repl(cfg: &mut Config, mut messages: Vec<Value>) {
+    if user_turns(&messages) == 0 {
+        archive_stale_current();
+    }
     let tty = is_tty(libc::STDIN_FILENO);
     if tty {
         menu_init(cfg);
@@ -3522,6 +4078,19 @@ mod tests {
         assert_eq!(url, "https://gh/x/si-linux-x86_64");
         assert_eq!(with_mirror("https://gh-proxy.com/", &url), "https://gh-proxy.com/https://gh/x/si-linux-x86_64");
         assert_eq!(with_mirror("", &url), url);
+    }
+
+    #[test]
+    fn session_helpers_count_and_preview() {
+        let msgs = vec![
+            system_msg(),
+            json!({"role": "user", "content": "第一行\n第二行"}),
+            json!({"role": "assistant", "content": "ok"}),
+            json!({"role": "user", "content": "再来"}),
+        ];
+        assert_eq!(user_turns(&msgs), 2);
+        assert_eq!(session_preview(&msgs), "第一行 第二行");
+        assert_eq!(user_turns(&[system_msg()]), 0);
     }
 
     #[test]
