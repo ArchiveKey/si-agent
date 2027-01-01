@@ -795,8 +795,22 @@ fn char_len(s: &str) -> usize {
 fn summarize_result(name: &str, s: &str) -> String {
     if name == "todo" {
         let list = todos().lock().unwrap().clone();
+        if list.is_empty() {
+            return "待办已清空".to_string();
+        }
         let done = list.iter().filter(|(_, st)| st == "completed").count();
-        return format!("待办 {}/{}", done, list.len());
+        let marks: Vec<String> = list
+            .iter()
+            .map(|(c, st)| {
+                let m = match st.as_str() {
+                    "completed" => "✓",
+                    "in_progress" => "▶",
+                    _ => "○",
+                };
+                format!("{} {}", m, c)
+            })
+            .collect();
+        return format!("待办 {}/{} · {}", done, list.len(), marks.join("  "));
     }
     let mut lines = s.lines().map(|l| l.trim()).filter(|l| !l.is_empty());
     let mut first = lines.next().unwrap_or("");
@@ -4440,6 +4454,407 @@ fn serve(cfg: &Config, bind: &str) -> Result<(), String> {
     Ok(())
 }
 
+// ---------- QQ 一键接入：扫码 → 自动配置 → 开机自启 ----------
+fn napcat_root() -> PathBuf {
+    env::var_os("SI_NAPCAT_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home().join("napcat"))
+}
+
+fn napcat_config_dir(root: &Path) -> PathBuf {
+    root.join("qq/resources/app/napcat/config")
+}
+
+fn napcat_qr_path(root: &Path) -> PathBuf {
+    root.join("qq/resources/app/napcat/cache/qrcode.png")
+}
+
+fn onebot_cfg_file(config_dir: &Path) -> Option<PathBuf> {
+    let mut files: Vec<PathBuf> = fs::read_dir(config_dir)
+        .ok()?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| {
+            p.file_name()
+                .and_then(|s| s.to_str())
+                .map(|s| s.starts_with("onebot11_") && s.ends_with(".json"))
+                .unwrap_or(false)
+        })
+        .collect();
+    files.sort();
+    files.pop()
+}
+
+/// 读取 NapCat 的 OneBot HTTP 服务地址与 token
+fn napcat_onebot_creds(config_dir: &Path) -> Option<(String, String)> {
+    let path = onebot_cfg_file(config_dir)?;
+    let v: Value = serde_json::from_str(&fs::read_to_string(path).ok()?).ok()?;
+    let s = v["network"]["httpServers"].as_array()?.first()?.clone();
+    if !s["enable"].as_bool().unwrap_or(false) {
+        return None;
+    }
+    let host = s["host"].as_str().unwrap_or("127.0.0.1");
+    let host = if host == "0.0.0.0" || host == "::" {
+        "127.0.0.1"
+    } else {
+        host
+    };
+    Some((
+        format!("http://{}:{}", host, s["port"].as_u64()?),
+        s["token"].as_str().unwrap_or("").to_string(),
+    ))
+}
+
+/// 让 NapCat 把消息上报到 si gateway；返回配置是否有改动
+fn ensure_http_client(config_dir: &Path, url: &str, token: &str) -> Result<bool, String> {
+    let path = onebot_cfg_file(config_dir)
+        .ok_or_else(|| "找不到 NapCat 的 onebot11_*.json".to_string())?;
+    let txt = fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    let mut v: Value = serde_json::from_str(&txt).map_err(|e| e.to_string())?;
+    let net = v["network"]
+        .as_object_mut()
+        .ok_or_else(|| "NapCat 配置缺少 network".to_string())?;
+    let clients = net.entry("httpClients").or_insert_with(|| json!([]));
+    if !clients.is_array() {
+        *clients = json!([]);
+    }
+    let arr = clients.as_array_mut().unwrap();
+    let mut changed = false;
+    match arr.iter_mut().find(|c| c["name"].as_str() == Some("si-gateway")) {
+        Some(c) => {
+            if c["url"].as_str() != Some(url) {
+                c["url"] = json!(url);
+                changed = true;
+            }
+            if c["token"].as_str() != Some(token) {
+                c["token"] = json!(token);
+                changed = true;
+            }
+            if c["enable"].as_bool() != Some(true) {
+                c["enable"] = json!(true);
+                changed = true;
+            }
+        }
+        None => {
+            arr.push(json!({
+                "name": "si-gateway",
+                "enable": true,
+                "url": url,
+                "reportSelfMessage": false,
+                "messagePostFormat": "array",
+                "token": token,
+                "debug": false,
+                "heartInterval": 30000,
+                "reconnectInterval": 3000
+            }));
+            changed = true;
+        }
+    }
+    if changed {
+        let s = serde_json::to_string_pretty(&v).map_err(|e| e.to_string())?;
+        fs::write(&path, s).map_err(|e| e.to_string())?;
+    }
+    Ok(changed)
+}
+
+#[cfg(unix)]
+fn sh_out(cmd: &str) -> Result<String, String> {
+    let out = Command::new("/bin/bash")
+        .arg("-c")
+        .arg(cmd)
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if err.is_empty() { format!("命令失败: {}", cmd) } else { err });
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).to_string())
+}
+
+fn onebot_login(api: &str, token: &str) -> Option<u64> {
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(2))
+        .timeout_read(Duration::from_secs(3))
+        .build();
+    let url = format!("{}/get_login_info", api.trim_end_matches('/'));
+    let mut req = agent.post(&url).set("Content-Type", "application/json");
+    if !token.is_empty() {
+        req = req.set("Authorization", &format!("Bearer {}", token));
+    }
+    let v: Value = req.send_string("{}").ok()?.into_json().ok()?;
+    if v["status"].as_str() == Some("ok") {
+        v["data"]["user_id"].as_u64()
+    } else {
+        None
+    }
+}
+
+fn print_qr(png: &Path) {
+    if is_tty(FD_STDOUT) {
+        let ok = Command::new("chafa")
+            .args([
+                "--format",
+                "symbols",
+                "--symbols",
+                "block",
+                "--colors",
+                "2",
+                "--size",
+                "41x21",
+            ])
+            .arg(png)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if ok {
+            return;
+        }
+    }
+    println!(
+        "{}",
+        t(
+            &format!("二维码图片: {}", png.display()),
+            &format!("QR image: {}", png.display())
+        )
+    );
+}
+
+/// 等扫码：二维码文件一变就重新渲染，登录成功返回 QQ 号
+fn wait_qq_login(root: &Path, api: &str, token: &str, secs: u64) -> Option<u64> {
+    let qr = napcat_qr_path(root);
+    let mut shown: Option<SystemTime> = None;
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(secs) {
+        if let Some(uid) = onebot_login(api, token) {
+            return Some(uid);
+        }
+        let mt = fs::metadata(&qr).ok().and_then(|m| m.modified().ok());
+        if mt.is_some() && mt != shown {
+            shown = mt;
+            println!(
+                "{}",
+                tc(
+                    CYAN,
+                    &t(
+                        "请用手机 QQ 扫码登录（二维码每两分钟自动刷新）",
+                        "Scan with mobile QQ to sign in (QR refreshes every ~2 min)"
+                    )
+                )
+            );
+            print_qr(&qr);
+        }
+        thread::sleep(Duration::from_millis(1500));
+    }
+    None
+}
+
+fn gateway_unit_path() -> PathBuf {
+    home().join(".config/systemd/user/si-gateway.service")
+}
+
+fn gateway_unit_text(exe: &Path, bind: &str) -> String {
+    format!(
+        "[Unit]\nDescription=si gateway (OpenAI-compatible API + OneBot v11 QQ bridge)\nAfter=network-online.target napcat.service\nWants=napcat.service\n\n[Service]\nType=simple\nExecStart={} --serve {}\nRestart=always\nRestartSec=5\nKillMode=mixed\n\n[Install]\nWantedBy=default.target\n",
+        exe.display(),
+        bind
+    )
+}
+
+fn install_gateway_unit(exe: &Path, bind: &str) -> Result<PathBuf, String> {
+    let p = gateway_unit_path();
+    if let Some(dir) = p.parent() {
+        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    fs::write(&p, gateway_unit_text(exe, bind)).map_err(|e| e.to_string())?;
+    Ok(p)
+}
+
+#[cfg(unix)]
+fn qq_setup(cfg: &mut Config, bind: &str) -> Result<String, String> {
+    let root = napcat_root();
+    if !root.is_dir() {
+        return Err(t(
+            &format!("找不到 NapCat 目录: {}（可用 SI_NAPCAT_DIR 指定）", root.display()),
+            &format!("NapCat directory not found: {} (set SI_NAPCAT_DIR)", root.display()),
+        ));
+    }
+    let cfg_dir = napcat_config_dir(&root);
+    let active = sh_out("systemctl --user is-active napcat")
+        .map(|s| s.trim() == "active")
+        .unwrap_or(false);
+    if !active {
+        println!("{}", tc(DIM, &t("启动 NapCat…", "Starting NapCat…")));
+        sh_out("systemctl --user start napcat")?;
+        thread::sleep(Duration::from_secs(3));
+    }
+    let (api, token) = match napcat_onebot_creds(&cfg_dir) {
+        Some(x) => x,
+        None => {
+            return Err(t(
+                "NapCat 的 OneBot HTTP 服务端未启用（WebUI 里开启 HTTP 服务，端口 3000）",
+                "NapCat OneBot HTTP server is disabled (enable it in WebUI on port 3000)",
+            ))
+        }
+    };
+    println!(
+        "{}",
+        tc(DIM, &t(&format!("OneBot HTTP: {}", api), &format!("OneBot HTTP: {}", api)))
+    );
+    let uid = match wait_qq_login(&root, &api, &token, 300) {
+        Some(u) => u,
+        None => {
+            return Err(t(
+                "等待扫码超时（5 分钟）。可重跑 si --qq，或先手动登录 NapCat",
+                "Timed out waiting for QR scan (5 min). Re-run si --qq or sign in to NapCat manually",
+            ))
+        }
+    };
+    println!(
+        "{}",
+        tc(GREEN, &t(&format!("QQ 已登录: {}", uid), &format!("QQ signed in: {}", uid)))
+    );
+    cfg.onebot_api = api.clone();
+    cfg.onebot_token = token.clone();
+    save_cfg(cfg);
+    let hook = format!("http://127.0.0.1:{}/onebot", cfg.gateway_port);
+    if ensure_http_client(&cfg_dir, &hook, &token)? {
+        println!(
+            "{}",
+            tc(
+                DIM,
+                &t(
+                    &format!("消息上报已指向 {}，重启 NapCat 生效…", hook),
+                    &format!("Pointing NapCat events at {}, restarting…", hook)
+                )
+            )
+        );
+        sh_out("systemctl --user restart napcat")?;
+        if wait_qq_login(&root, &api, &token, 120).is_none() {
+            println!(
+                "{}",
+                tc(
+                    YELLOW,
+                    &t(
+                        "NapCat 重启后还没登录，稍后重跑 si --qq 即可",
+                        "NapCat not signed in after restart; re-run si --qq later"
+                    )
+                )
+            );
+        }
+    }
+    let exe = env::current_exe()
+        .map(|p| fs::canonicalize(&p).unwrap_or_else(|_| p))
+        .map_err(|e| e.to_string())?;
+    let unit = install_gateway_unit(&exe, bind)?;
+    sh_out("systemctl --user daemon-reload")?;
+    sh_out("systemctl --user enable si-gateway.service")?;
+    sh_out("systemctl --user restart si-gateway.service")?;
+    let addr: std::net::SocketAddr = format!("127.0.0.1:{}", cfg.gateway_port)
+        .parse()
+        .map_err(|e: std::net::AddrParseError| e.to_string())?;
+    let mut listening = false;
+    for _ in 0..20 {
+        if TcpStream::connect_timeout(&addr, Duration::from_millis(400)).is_ok() {
+            listening = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(300));
+    }
+    Ok(t(
+        &format!(
+            "完成：gateway 在 127.0.0.1:{} 运行并已设为开机自启（{}）{}\n现在用任意 QQ 给 {} 发消息，就会自动回复（含工具调用轨迹）",
+            cfg.gateway_port,
+            unit.display(),
+            if listening {
+                ""
+            } else {
+                "\n（端口暂未监听，查看 journalctl --user -u si-gateway）"
+            },
+            uid
+        ),
+        &format!(
+            "Done: gateway on 127.0.0.1:{} running and enabled at boot ({}){}\nMessage {} from any QQ account and it replies automatically (with tool-call trace)",
+            cfg.gateway_port,
+            unit.display(),
+            if listening {
+                ""
+            } else {
+                "\n(port not listening yet; check journalctl --user -u si-gateway)"
+            },
+            uid
+        ),
+    ))
+}
+
+#[cfg(not(unix))]
+fn qq_setup(_cfg: &mut Config, _bind: &str) -> Result<String, String> {
+    Err("si --qq 目前只支持 Linux（systemd 用户服务）".to_string())
+}
+
+/// si --service install|uninstall|status：管理开机自启
+#[cfg(unix)]
+fn service_ctl(cfg: &Config, bind: &str, sub: &str) -> Result<String, String> {
+    match sub {
+        "install" | "enable" => {
+            let exe = env::current_exe()
+                .map(|p| fs::canonicalize(&p).unwrap_or_else(|_| p))
+                .map_err(|e| e.to_string())?;
+            let unit = install_gateway_unit(&exe, bind)?;
+            sh_out("systemctl --user daemon-reload")?;
+            sh_out("systemctl --user enable si-gateway.service")?;
+            sh_out("systemctl --user restart si-gateway.service")?;
+            Ok(t(
+                &format!(
+                    "已安装并启动 si-gateway.service（{}），开机自启已开启\n端口 127.0.0.1:{} · 查看日志: journalctl --user -u si-gateway -f",
+                    unit.display(),
+                    cfg.gateway_port
+                ),
+                &format!(
+                    "Installed and started si-gateway.service ({}), enabled at boot\nport 127.0.0.1:{} · logs: journalctl --user -u si-gateway -f",
+                    unit.display(),
+                    cfg.gateway_port
+                ),
+            ))
+        }
+        "uninstall" | "disable" | "remove" => {
+            let _ = sh_out("systemctl --user disable --now si-gateway.service");
+            let p = gateway_unit_path();
+            let _ = fs::remove_file(&p);
+            let _ = sh_out("systemctl --user daemon-reload");
+            Ok(t(
+                &format!("已停止并删除 {}", p.display()),
+                &format!("Stopped and removed {}", p.display()),
+            ))
+        }
+        "status" => {
+            let active = sh_out("systemctl --user is-active si-gateway").unwrap_or_default();
+            let enabled = sh_out("systemctl --user is-enabled si-gateway").unwrap_or_default();
+            Ok(t(
+                &format!(
+                    "si-gateway: {} · 开机自启: {}\n端口: 127.0.0.1:{}",
+                    active.trim(),
+                    enabled.trim(),
+                    cfg.gateway_port
+                ),
+                &format!(
+                    "si-gateway: {} · enabled at boot: {}\nport: 127.0.0.1:{}",
+                    active.trim(),
+                    enabled.trim(),
+                    cfg.gateway_port
+                ),
+            ))
+        }
+        _ => Err(t(
+            &format!("未知子命令: {}（可用 install / uninstall / status）", sub),
+            &format!("Unknown subcommand: {} (install / uninstall / status)", sub),
+        )),
+    }
+}
+
+#[cfg(not(unix))]
+fn service_ctl(_cfg: &Config, _bind: &str, _sub: &str) -> Result<String, String> {
+    Err("si --service 目前只支持 Linux（systemd 用户服务）".to_string())
+}
+
 // ---------- REPL ----------
 fn repl(cfg: &mut Config, mut messages: Vec<Value>) {
     if user_turns(&messages) == 0 {
@@ -4546,8 +4961,8 @@ fn repl(cfg: &mut Config, mut messages: Vec<Value>) {
 // ---------- 入口 ----------
 fn usage() -> String {
     t(
-        "usage: si [-h] [-c] [-m MODEL] [--base-url BASE_URL] [--models] [--jobs]\n              [--logs ID] [--kill ID] [--update] [--serve [BIND]] [prompt]\n\nsi — 终端 agent（工具: bash + bing 搜索 + 文件读写，支持后台任务与自更新）\n     --serve 启动内置 gateway：OpenAI 兼容 /v1/chat/completions + OneBot v11 /onebot（接 QQ）",
-        "usage: si [-h] [-c] [-m MODEL] [--base-url BASE_URL] [--models] [--jobs]\n              [--logs ID] [--kill ID] [--update] [--serve [BIND]] [prompt]\n\nsi — terminal agent (tools: bash + bing search + file IO, background tasks, self-update)\n     --serve starts the built-in gateway: OpenAI-compatible /v1/chat/completions + OneBot v11 /onebot (QQ)",
+        "usage: si [-h] [-c] [-m MODEL] [--base-url BASE_URL] [--models] [--jobs]\n              [--logs ID] [--kill ID] [--update] [--serve [BIND]] [--qq [BIND]]\n              [--service install|uninstall|status] [prompt]\n\nsi — 终端 agent（工具: bash + bing 搜索 + 文件读写，支持后台任务与自更新）\n     --serve    启动内置 gateway：OpenAI 兼容 /v1/chat/completions + OneBot v11 /onebot\n     --qq       一条命令接入 QQ：扫码登录 NapCat → 自动写 OneBot 配置 → 装 gateway 开机自启\n     --service  管理 gateway 的 systemd 用户服务（install / uninstall / status）",
+        "usage: si [-h] [-c] [-m MODEL] [--base-url BASE_URL] [--models] [--jobs]\n              [--logs ID] [--kill ID] [--update] [--serve [BIND]] [--qq [BIND]]\n              [--service install|uninstall|status] [prompt]\n\nsi — terminal agent (tools: bash + bing search + file IO, background tasks, self-update)\n     --serve    start the built-in gateway: OpenAI-compatible /v1/chat/completions + OneBot v11 /onebot\n     --qq       one-command QQ setup: scan QR to sign in NapCat → write OneBot config → enable gateway at boot\n     --service  manage the gateway systemd user service (install / uninstall / status)",
     )
 }
 
@@ -4564,6 +4979,8 @@ fn main() {
     let mut update_flag = false;
     let mut serve_flag = false;
     let mut serve_bind = "127.0.0.1".to_string();
+    let mut qq_flag = false;
+    let mut service_cmd: Option<String> = None;
     let mut logs: Option<String> = None;
     let mut kill: Option<String> = None;
     let mut i = 0;
@@ -4607,6 +5024,20 @@ fn main() {
                         i += 1;
                     }
                 }
+            }
+            "--qq" => {
+                qq_flag = true;
+                if let Some(next) = args.get(i + 1) {
+                    if !next.starts_with('-') && next.parse::<u16>().is_err() {
+                        serve_bind = next.clone();
+                        i += 1;
+                    }
+                }
+            }
+            "--service" => {
+                i += 1;
+                let sub = args.get(i).cloned().unwrap_or_else(|| "install".to_string());
+                service_cmd = Some(sub);
             }
             "--logs" => {
                 i += 1;
@@ -4655,6 +5086,26 @@ fn main() {
     }
     if update_flag {
         match update_self() {
+            Ok(msg) => println!("{}", tc(GREEN, &msg)),
+            Err(e) => {
+                println!("{}", tc(RED, &e));
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    if qq_flag {
+        match qq_setup(&mut cfg, &serve_bind) {
+            Ok(msg) => println!("{}", tc(GREEN, &msg)),
+            Err(e) => {
+                println!("{}", tc(RED, &e));
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    if let Some(sub) = service_cmd {
+        match service_ctl(&cfg, &serve_bind, &sub) {
             Ok(msg) => println!("{}", tc(GREEN, &msg)),
             Err(e) => {
                 println!("{}", tc(RED, &e));
@@ -4843,6 +5294,57 @@ mod tests {
     }
 
     #[test]
+    fn napcat_config_read_and_rewrite() {
+        let dir = std::env::temp_dir().join(format!("si-napcat-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("onebot11_123456.json");
+        fs::write(
+            &f,
+            json!({
+                "network": {
+                    "httpServers": [{
+                        "name": "t", "enable": true, "host": "127.0.0.1",
+                        "port": 3000, "token": "abc"
+                    }],
+                    "httpClients": []
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        assert_eq!(onebot_cfg_file(&dir), Some(f.clone()));
+        let (api, token) = napcat_onebot_creds(&dir).unwrap();
+        assert_eq!(api, "http://127.0.0.1:3000");
+        assert_eq!(token, "abc");
+
+        // 首次写入 httpClients
+        assert!(ensure_http_client(&dir, "http://127.0.0.1:8787/onebot", "abc").unwrap());
+        // 重复调用不应再改
+        assert!(!ensure_http_client(&dir, "http://127.0.0.1:8787/onebot", "abc").unwrap());
+        // 换地址会改
+        assert!(ensure_http_client(&dir, "http://127.0.0.1:9999/onebot", "abc").unwrap());
+
+        let v: Value = serde_json::from_str(&fs::read_to_string(&f).unwrap()).unwrap();
+        let c = &v["network"]["httpClients"][0];
+        assert_eq!(c["name"], "si-gateway");
+        assert_eq!(c["url"], "http://127.0.0.1:9999/onebot");
+        assert_eq!(c["enable"], true);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gateway_unit_has_boot_and_napcat_deps() {
+        let txt = gateway_unit_text(Path::new("/usr/local/bin/si"), "127.0.0.1");
+        assert!(txt.contains("ExecStart=/usr/local/bin/si --serve 127.0.0.1"));
+        assert!(txt.contains("WantedBy=default.target"));
+        assert!(txt.contains("After=network-online.target napcat.service"));
+        assert!(txt.contains("Restart=always"));
+    }
+
+    #[test]
     fn gateway_helpers_parse_and_summarize() {
         let m = json!([
             {"type": "text", "data": {"text": "你好"}},
@@ -4863,8 +5365,9 @@ mod tests {
             ("x".into(), "completed".into()),
             ("y".into(), "pending".into()),
         ];
-        assert_eq!(summarize_result("todo", ""), "待办 1/2");
+        assert_eq!(summarize_result("todo", ""), "待办 1/2 · ✓ x  ○ y");
         todos().lock().unwrap().clear();
+        assert_eq!(summarize_result("todo", ""), "待办已清空");
 
         assert!(trace_block(&[]).is_empty());
         assert!(trace_block(&["⚙ bash  ls".to_string()]).contains("ls"));

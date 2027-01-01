@@ -107,6 +107,32 @@ si --version           # 显示版本
 
 QQ 端配置（以 NapCat 为例）：HTTP 服务端开启，`HTTP 上报` 地址填 `http://127.0.0.1:8787/onebot`；私聊与群聊都会自动回复，回复末尾带 `🔧 工具调用` 列表。
 
+### 一条命令接入 QQ（扫码即用）
+
+本机已装好 NapCat 时，直接：
+
+```bash
+si --qq
+```
+
+它会依次完成：
+
+1. 确保 `napcat.service` 已启动；
+2. 把 NapCat 不断刷新的登录二维码用 `chafa` 直接渲染在终端里，手机 QQ 扫码即可（二维码约每两分钟自动刷新，终端会跟着重画）；
+3. 登录成功后从 `onebot11_<uin>.json` 读出 OneBot HTTP 地址与 token，写进 `~/.config/si/config.json`；
+4. 自动往 NapCat 配置里加一条 `si-gateway` 上报地址（`http://127.0.0.1:8787/onebot`）并重启 NapCat 生效；
+5. 生成 `~/.config/systemd/user/si-gateway.service`，`enable + restart`，实现**开机自启**。
+
+完成后用任意 QQ 给它发消息就会自动回复。安装位置可用 `SI_NAPCAT_DIR` 覆盖（默认 `~/napcat`）。
+
+只想要开机自启、不重跑扫码：
+
+```bash
+si --service install     # 写 unit + enable + restart
+si --service status      # 查看是否 active / enabled
+si --service uninstall   # 停用并删除 unit
+```
+
 ### REPL 内命令
 
 | 命令 | 说明 |
