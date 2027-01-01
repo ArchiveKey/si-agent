@@ -3420,7 +3420,7 @@ fn setting_choices(cfg: &Config, key: &str) -> Vec<(String, String)> {
         }
         "onebot_api" => vec![
             (
-                format!("http://127.0.0.1:3000 {}", t("(NapCat/Lagrange)", "(NapCat/Lagrange)")),
+                format!("http://127.0.0.1:3000 {}", t("(OneBot v11)", "(OneBot v11)")),
                 "http://127.0.0.1:3000".into(),
             ),
             (t("输入地址…", "Enter URL…"), "__edit__".into()),
