@@ -523,6 +523,13 @@ fn read_stream(resp: ureq::Response, ui: &mut Ui, recv: &mut u64) -> Result<Chat
                             if !frag.is_empty() {
                                 slot.2 = accum_args(&slot.2, frag);
                                 ui.measure(frag);
+                                // write_file 边收参数边报进度（文件落盘是瞬时的，进度只能从这里看）
+                                if slot.1 == "write_file" {
+                                    let (nl, nc) = content_stats(&slot.2);
+                                    if nc > 0 {
+                                        ui.write_progress(nl, nc);
+                                    }
+                                }
                             }
                         }
                     }
@@ -1589,6 +1596,36 @@ fn write_file_tool(path: &str, content: &str) -> String {
     }
 }
 
+/// 从未完成的 JSON 参数里取出 content 字段已到达的（行数, 字数），用于实时进度。
+/// 参数是流式碎片拼起来的，不能当合法 JSON 解析；`"content": "…"` 与 `"content":"…"` 都要认。
+fn content_stats(args: &str) -> (usize, usize) {
+    let Some(i) = args.find("\"content\"") else {
+        return (0, 0);
+    };
+    // 跳过 content 键之后的冒号与空白，直到值的开引号
+    let mut it = args[i + 9..].chars().skip_while(|c| *c != '"');
+    if it.next().is_none() {
+        return (0, 0); // 值还没开始
+    }
+    let mut lines = 1usize;
+    let mut chars = 0usize;
+    while let Some(c) = it.next() {
+        match c {
+            '"' => break,
+            '\\' => match it.next() {
+                Some('n') => {
+                    lines += 1;
+                    chars += 1;
+                }
+                Some(_) => chars += 1,
+                None => break,
+            },
+            _ => chars += 1,
+        }
+    }
+    (lines, chars)
+}
+
 fn edit_file_tool(path: &str, old_string: &str, new_string: &str, replace_all: bool) -> String {
     let p = expand_path(path);
     let disp = p.to_string_lossy();
@@ -1631,6 +1668,61 @@ fn edit_file_tool(path: &str, old_string: &str, new_string: &str, replace_all: b
 fn todos() -> &'static Mutex<Vec<(String, String)>> {
     static TODOS: OnceLock<Mutex<Vec<(String, String)>>> = OnceLock::new();
     TODOS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// 进行中待办的开始时刻（content -> 开始时间）
+fn todo_start() -> &'static Mutex<HashMap<String, Instant>> {
+    static S: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+    S.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// 自上次 todo 更新以来发生的工具调用（含结果摘要）
+fn todo_work() -> &'static Mutex<Vec<String>> {
+    static W: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
+    W.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// 一条待办的完成播报
+struct TodoDone {
+    content: String,
+    secs: f64,
+    work: Vec<String>,
+}
+
+fn todo_done() -> &'static Mutex<Vec<TodoDone>> {
+    static E: OnceLock<Mutex<Vec<TodoDone>>> = OnceLock::new();
+    E.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn take_todo_done() -> Vec<TodoDone> {
+    std::mem::take(&mut *todo_done().lock().unwrap())
+}
+
+/// 记下这次工具调用（带结果摘要），待办完成时作为「过程」回放
+fn note_tool_work(name: &str, raw: &str, summary: &str) {
+    let brief = serde_json::from_str::<Value>(raw)
+        .ok()
+        .and_then(|j| {
+            ["command", "query", "path"]
+                .iter()
+                .find_map(|k| j[*k].as_str().map(|s| s.to_string()))
+        })
+        .unwrap_or_else(|| raw.to_string());
+    let brief: String = brief.replace('\n', " ").chars().take(60).collect();
+    let brief = brief.trim();
+    let line = if summary.is_empty() {
+        format!("⚙ {} {}", name, brief)
+    } else {
+        let res: String = summary.replace('\n', " ").chars().take(60).collect();
+        format!("⚙ {} {} → {}", name, brief, res.trim())
+    };
+    todo_work().lock().unwrap().push(line);
+}
+
+/// gateway / QQ 等无终端模式：不往终端刷交互输出
+fn headless_flag() -> &'static AtomicBool {
+    static H: OnceLock<AtomicBool> = OnceLock::new();
+    H.get_or_init(|| AtomicBool::new(false))
 }
 
 fn todo_mark(status: &str) -> &'static str {
@@ -1762,6 +1854,7 @@ fn dispatch(name: &str, args: &Value) -> Result<String, ToolErr> {
             truthy(&args["replace_all"]),
         )),
         "todo" => {
+            let prev = todos().lock().unwrap().clone();
             let mut list: Vec<(String, String)> = Vec::new();
             for it in args["items"].as_array().map(|a| a.as_slice()).unwrap_or(&[]) {
                 let content = it["content"].as_str().unwrap_or("").trim().to_string();
@@ -1775,6 +1868,53 @@ fn dispatch(name: &str, args: &Value) -> Result<String, ToolErr> {
                 };
                 list.push((content, status.to_string()));
             }
+            let now = Instant::now();
+            // 新进入 in_progress 的记下开始时间
+            {
+                let mut st = todo_start().lock().unwrap();
+                for (c, s) in &list {
+                    if s == "in_progress" {
+                        st.entry(c.clone()).or_insert(now);
+                    }
+                }
+            }
+            // 刚变成 completed 的：算耗时 + 带上期间的工具体
+            let mut work = std::mem::take(&mut *todo_work().lock().unwrap());
+            let mut events: Vec<TodoDone> = Vec::new();
+            for (c, s) in &list {
+                if s != "completed" {
+                    continue;
+                }
+                let before = prev
+                    .iter()
+                    .find(|(pc, _)| pc == c)
+                    .map(|(_, ps)| ps.as_str());
+                if before == Some("completed") {
+                    continue;
+                }
+                let start = todo_start().lock().unwrap().remove(c);
+                let secs = start
+                    .map(|t| now.duration_since(t).as_secs_f64())
+                    .unwrap_or(0.0);
+                let w = if events.is_empty() && !work.is_empty() {
+                    std::mem::take(&mut work)
+                } else {
+                    Vec::new()
+                };
+                events.push(TodoDone {
+                    content: c.clone(),
+                    secs,
+                    work: w,
+                });
+            }
+            if !events.is_empty() {
+                todo_done().lock().unwrap().extend(events);
+            }
+            // 只保留仍在进行中的开始时间
+            todo_start()
+                .lock()
+                .unwrap()
+                .retain(|k, _| list.iter().any(|(c, s)| c == k && s == "in_progress"));
             *todos().lock().unwrap() = list;
             let text = format_todos(&todos().lock().unwrap());
             Ok(text)
@@ -1844,7 +1984,14 @@ fn est_tokens(s: &str) -> f64 {
 }
 
 // ---------- 底部固定菜单 / 上下文状态 ----------
-const MENU_ROWS: usize = 5;
+const MENU_BASE_ROWS: usize = 4; // 模型 / 速度 / 上下文 / 分隔线
+const MENU_MAX_TODO_LINES: usize = 8;
+
+/// 菜单实际占用的行数：待办每条一行，随条数增长，但不超过半屏
+fn menu_rows(rows: usize, todo_n: usize) -> usize {
+    let want = MENU_BASE_ROWS + todo_n.clamp(1, MENU_MAX_TODO_LINES);
+    want.min((rows / 2).max(MENU_BASE_ROWS + 1))
+}
 
 #[derive(Clone)]
 struct MenuState {
@@ -1946,13 +2093,14 @@ fn draw_menu() {
         return;
     }
     let (cols, rows) = term_size();
-    if rows <= MENU_ROWS + 1 {
+    let items = todos().lock().unwrap().clone();
+    let mrows = menu_rows(rows, items.len());
+    if rows <= mrows + 1 {
         return;
     }
-    let region_end = rows - MENU_ROWS;
+    let region_end = rows - mrows;
     let ms = menu_state().lock().unwrap().clone();
     let (used, limit) = *ctx_state().lock().unwrap();
-    let items = todos().lock().unwrap().clone();
 
     let line1 = tc(CYAN, &fit_plain(
         &t(
@@ -1986,34 +2134,48 @@ fn draw_menu() {
             )
         )
     );
-    let line4 = if items.is_empty() {
-        tc(
+    // 待办分多行：每条一行，首行带 "待办 d/n" 头，超过上限时末尾折成一行提示
+    let mut todo_lines: Vec<String> = Vec::new();
+    if items.is_empty() {
+        todo_lines.push(tc(
             DIM,
             &fit_plain(&t("待办 空（多步骤任务时 AI 自动列出）", "Todo empty (AI lists steps automatically)"), cols),
-        )
+        ));
     } else {
         let done = items.iter().filter(|(_, st)| st == "completed").count();
-        let marks: Vec<String> = items
-            .iter()
-            .map(|(c, st)| {
-                let m = match st.as_str() {
-                    "completed" => "✓",
-                    "in_progress" => "▶",
-                    _ => "○",
-                };
-                format!("{} {}", m, c)
-            })
-            .collect();
-        let text = t(
-            &format!("待办 {}/{} · {}", done, items.len(), marks.join("  ")),
-            &format!("Todo {}/{} · {}", done, items.len(), marks.join("  ")),
-        );
-        let color = if done == items.len() { GREEN } else { YELLOW };
-        tc(color, &fit_plain(&text, cols))
-    };
+        let max = MENU_MAX_TODO_LINES;
+        let truncated = items.len() > max;
+        let shown = if truncated { max - 1 } else { items.len() };
+        for (i, (c, st)) in items.iter().take(shown).enumerate() {
+            let (color, mark) = match st.as_str() {
+                "completed" => (GREEN, "✓"),
+                "in_progress" => (YELLOW, "▶"),
+                _ => (DIM, "○"),
+            };
+            let head = if i == 0 {
+                t(
+                    &format!("待办 {}/{} ", done, items.len()),
+                    &format!("Todo {}/{} ", done, items.len()),
+                )
+            } else {
+                "     ".to_string()
+            };
+            let avail = cols.saturating_sub(wlen(&head) + 1);
+            let body = tc(color, &fit_plain(&format!("{} {}. {}", mark, i + 1, c), avail));
+            todo_lines.push(format!("{}{}", tc(DIM, &head), body));
+        }
+        if truncated {
+            todo_lines.push(tc(
+                DIM,
+                &format!("     … {} 条未显示", items.len() - shown),
+            ));
+        }
+    }
     let line5 = tc(DIM, &"─".repeat(cols.max(1)));
 
-    let lines = [line1, line2, line3, line4, line5];
+    let mut lines = vec![line1, line2, line3];
+    lines.extend(todo_lines);
+    lines.push(line5);
     let mut out = std::io::stdout();
     let _ = write!(out, "\x1b7\x1b[1;{}r", region_end);
     for (i, l) in lines.iter().enumerate() {
@@ -2023,17 +2185,18 @@ fn draw_menu() {
     let _ = out.flush();
 }
 
-/// 进入固定菜单模式：底部 MENU_ROWS 行不滚动，上方为滚动区域（滚动历史进 scrollback）。
+/// 进入固定菜单模式：底部动态行数（随待办条数变化）不滚动，上方为滚动区域（滚动历史进 scrollback）。
 fn menu_enter() {
     if !is_tty(FD_STDOUT) {
         return;
     }
     let (_, rows) = term_size();
-    if rows <= MENU_ROWS + 1 {
+    let mrows = menu_rows(rows, todos().lock().unwrap().len());
+    if rows <= mrows + 1 {
         return;
     }
     menu_enabled().store(true, Ordering::Relaxed);
-    let region_end = rows - MENU_ROWS;
+    let region_end = rows - mrows;
     let mut out = std::io::stdout();
     let _ = write!(out, "\x1b[2J\x1b[1;{}r\x1b[1;1H", region_end);
     let _ = out.flush();
@@ -2070,6 +2233,7 @@ impl Ui {
     fn headless(show_thinking: bool) -> Ui {
         let mut ui = Ui::new(show_thinking);
         ui.headless = true;
+        headless_flag().store(true, Ordering::Relaxed);
         ui
     }
     fn trace_lines(&self) -> Vec<String> {
@@ -2102,7 +2266,7 @@ impl Ui {
             *think_log().lock().unwrap() = full;
             let (_, rows) = term_size();
             let eff_rows = if menu_enabled().load(Ordering::Relaxed) {
-                rows.saturating_sub(MENU_ROWS)
+                rows.saturating_sub(menu_rows(rows, todos().lock().unwrap().len()))
             } else {
                 rows
             };
@@ -2252,8 +2416,74 @@ impl Ui {
             tc(DIM, &format!("  {}", brief))
         );
     }
+    /// write_file 流式参数进度：实时显示已收到的行数 / 字数
+    fn write_progress(&mut self, lines: usize, chars: usize) {
+        if self.headless {
+            return;
+        }
+        static LAST: OnceLock<Mutex<Option<(Instant, usize)>>> = OnceLock::new();
+        {
+            let mut g = LAST.get_or_init(|| Mutex::new(None)).lock().unwrap();
+            if let Some((t, c)) = *g {
+                if t.elapsed() < Duration::from_millis(120) && chars.saturating_sub(c) < 200 {
+                    return;
+                }
+            }
+            *g = Some((Instant::now(), chars));
+        }
+        // spinner 每 80ms 会重画同一行，先把进度抢过来
+        self.stop_sp();
+        print!(
+            "\r\x1b[K{}",
+            tc(
+                DIM,
+                &t(
+                    &format!("  ✎ 已接收 {} 行 / {} 字", lines, chars),
+                    &format!("  ✎ received {} lines / {} chars", lines, chars),
+                )
+            )
+        );
+        let _ = std::io::stdout().flush();
+    }
+    /// 播报刚完成的待办：工作了多久 + 期间做了什么
+    fn print_todo_done(&self) {
+        for ev in take_todo_done() {
+            // 一开始就是 completed 的没有开始时间，不硬凑 0 秒
+            let took = if ev.secs < 0.05 {
+                String::new()
+            } else if ev.secs >= 1.0 {
+                t(
+                    &format!(" · 工作了 {:.0} 秒", ev.secs),
+                    &format!(" · took {:.0}s", ev.secs),
+                )
+            } else {
+                t(
+                    &format!(" · 工作了 {:.1} 秒", ev.secs),
+                    &format!(" · took {:.1}s", ev.secs),
+                )
+            };
+            if self.headless {
+                continue;
+            }
+            println!(
+                "{}{}",
+                tc(DIM, "  ├─ "),
+                tc(
+                    GREEN,
+                    &t(
+                        &format!("✓ 完成「{}」{}", ev.content, took),
+                        &format!("✓ done \"{}\"{}", ev.content, took),
+                    )
+                )
+            );
+            for w in &ev.work {
+                println!("{}", tc(DIM, &format!("  │    {}", w)));
+            }
+        }
+    }
     fn tool_result(&mut self, name: &str, s: &str) {
         if self.headless {
+            take_todo_done();
             let summary = summarize_result(name, s);
             match self.trace.last_mut() {
                 Some(last) if last.1.is_empty() => last.1 = summary,
@@ -2264,6 +2494,7 @@ impl Ui {
         if name == "todo" {
             let list = todos().lock().unwrap().clone();
             if list.is_empty() {
+                take_todo_done();
                 println!("{}", tc(DIM, &t("  └─ 待办清单已清空", "  └─ Todo list cleared")));
                 draw_menu();
                 return;
@@ -2277,6 +2508,7 @@ impl Ui {
                 };
                 println!("{}{} {}. {}", tc(DIM, "  ├─ "), tc(color, mark), i + 1, content);
             }
+            self.print_todo_done();
             println!("{}", tc(DIM, &t(&format!("  └─ 完成 {}/{}", done, list.len()), &format!("  └─ Done {}/{}", done, list.len()))));
             draw_menu();
             return;
@@ -2414,6 +2646,9 @@ fn run_agent_inner(messages: &mut Vec<Value>, cfg: &Config, ui: &mut Ui) -> Opti
                     },
                 };
                 ui.tool_result(name, &result);
+                if name != "todo" {
+                    note_tool_work(name, raw, &summarize_result(name, &result));
+                }
                 let call_id = c["id"]
                     .as_str()
                     .filter(|s| !s.is_empty())
@@ -5540,6 +5775,16 @@ fn main() {
 mod tests {
     use super::*;
 
+    use std::sync::MutexGuard;
+
+    /// 待办队列是进程级全局状态，碰它们的用例必须串行
+    fn serial() -> MutexGuard<'static, ()> {
+        static L: OnceLock<Mutex<()>> = OnceLock::new();
+        L.get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
     #[test]
     fn accum_args_incremental_and_full() {
         assert_eq!(accum_args("", "{\"a\""), "{\"a\"");
@@ -5625,7 +5870,76 @@ mod tests {
     }
 
     #[test]
+    fn write_progress_counts_streamed_content() {
+        // 流式参数到达时统计 content 里已收到的行数/字数
+        assert_eq!(content_stats("{}"), (0, 0));
+        assert_eq!(content_stats(r#"{"path":"a.txt","content":""#), (1, 0));
+        assert_eq!(content_stats(r#"{"content":"hello\nworld""#), (2, 11));
+        // 转义引号算 1 个字，遇未转义的引号即结束
+        assert_eq!(content_stats(r#"{"content":"a\"b","x":1}"#), (1, 3));
+        // 真实模型与 json.dumps 会带空格："content": "…"
+        assert_eq!(content_stats(r#"{"path": "b", "content": "x\ny"}"#), (2, 3));
+        // 值还没到（只有键）时不算一行
+        assert_eq!(content_stats(r#"{"content"#), (0, 0));
+    }
+
+    #[test]
+    fn menu_rows_grows_with_todo_count() {
+        // 基础 4 行 + 每条待办一行，且不超过半屏
+        assert_eq!(menu_rows(40, 0), 5);
+        assert_eq!(menu_rows(40, 3), 7);
+        assert_eq!(menu_rows(40, 20), 12);
+        assert!(menu_rows(10, 8) <= 6);
+    }
+
+    #[test]
+    fn todo_done_reports_elapsed_and_work() {
+        let _g = serial();
+        todos().lock().unwrap().clear();
+        todo_start().lock().unwrap().clear();
+        todo_work().lock().unwrap().clear();
+        take_todo_done();
+
+        dispatch(
+            "todo",
+            &json!({"items": [{"content": "甲", "status": "in_progress"}]}),
+        )
+        .unwrap();
+        note_tool_work("bash", r#"{"command":"du -sh ~/.cache"}"#, "2.3G");
+        // 人在原地停一下，确保耗时 > 0
+        std::thread::sleep(Duration::from_millis(20));
+        dispatch(
+            "todo",
+            &json!({"items": [{"content": "甲", "status": "completed"}]}),
+        )
+        .unwrap();
+
+        // 并行测试会共用全局待办队列，只校验本用例那条
+        let ev: Vec<TodoDone> = take_todo_done()
+            .into_iter()
+            .filter(|e| e.content == "甲")
+            .collect();
+        assert_eq!(ev.len(), 1);
+        assert!(ev[0].secs > 0.0);
+        assert_eq!(ev[0].work.len(), 1);
+        assert!(ev[0].work[0].contains("du -sh") && ev[0].work[0].contains("2.3G"));
+
+        // 重复提交 completed 不应重复播报
+        dispatch(
+            "todo",
+            &json!({"items": [{"content": "甲", "status": "completed"}]}),
+        )
+        .unwrap();
+        assert!(take_todo_done().is_empty());
+
+        todos().lock().unwrap().clear();
+        todo_start().lock().unwrap().clear();
+        todo_work().lock().unwrap().clear();
+    }
+
+    #[test]
     fn todo_list_tracks_progress() {
+        let _g = serial();
         let r = dispatch(
             "todo",
             &json!({"items": [
@@ -5716,6 +6030,7 @@ mod tests {
 
     #[test]
     fn gateway_helpers_parse_and_summarize() {
+        let _g = serial();
         let m = json!([
             {"type": "text", "data": {"text": "你好"}},
             {"type": "image", "data": {"file": "a.jpg"}},
