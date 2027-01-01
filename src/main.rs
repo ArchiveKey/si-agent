@@ -349,6 +349,7 @@ enum ChatErr {
 struct ChatOk {
     text: Option<String>,
     calls: Option<Vec<Value>>,
+    finish: Option<String>,
 }
 
 fn valid_json(s: &str) -> bool {
@@ -414,6 +415,7 @@ enum StreamErr {
 fn read_stream(resp: ureq::Response, ui: &mut Ui, recv: &mut u64) -> Result<ChatOk, StreamErr> {
     let mut text = String::new();
     let mut calls: BTreeMap<usize, (String, String, String)> = BTreeMap::new();
+    let mut finish: Option<String> = None;
     let mut reader = BufReader::new(resp.into_reader());
     let mut buf: Vec<u8> = Vec::new();
     loop {
@@ -446,6 +448,11 @@ fn read_stream(resp: ureq::Response, ui: &mut Ui, recv: &mut u64) -> Result<Chat
         };
         if let Some(choices) = chunk["choices"].as_array() {
             for ch in choices {
+                if let Some(fr) = ch["finish_reason"].as_str() {
+                    if !fr.is_empty() {
+                        finish = Some(fr.to_string());
+                    }
+                }
                 let d = &ch["delta"];
                 if let Some(rc) = d["reasoning_content"]
                     .as_str()
@@ -511,6 +518,7 @@ fn read_stream(resp: ureq::Response, ui: &mut Ui, recv: &mut u64) -> Result<Chat
     Ok(ChatOk {
         text: if text.is_empty() { None } else { Some(text) },
         calls: call_list,
+        finish,
     })
 }
 
@@ -551,7 +559,10 @@ fn chat_nostream(cfg: &Config, messages: &[Value]) -> Result<ChatOk, ChatErr> {
         .as_array()
         .filter(|a| !a.is_empty())
         .cloned();
-    Ok(ChatOk { text, calls })
+    let finish = obj["choices"][0]["finish_reason"]
+        .as_str()
+        .map(|s| s.to_string());
+    Ok(ChatOk { text, calls, finish })
 }
 
 // ---------- 工具 1: bing_search ----------
@@ -1998,7 +2009,12 @@ impl Ui {
             if self.think_lines == 0 {
                 println!("{}", tc(DIM, &t(&format!("  ◇ 思考过程 · {} 字 · /think 查看", n), &format!("  ◇ Thinking · {} chars · /think to view", n))));
             } else if self.think_lines <= eff_rows.saturating_sub(2) {
-                print!("\r\x1b[{}A\x1b[J", self.think_lines - 1);
+                // 单行思考时不能上移一行（ESC[0A 等于上移 1 行，会把上一行内容吃掉）
+                if self.think_lines > 1 {
+                    print!("\r\x1b[{}A\x1b[J", self.think_lines - 1);
+                } else {
+                    print!("\r\x1b[K");
+                }
                 println!("{}", tc(DIM, &t(&format!("  ◇ 思考过程 · {} 字 · /think 查看", n), &format!("  ◇ Thinking · {} chars · /think to view", n))));
             } else {
                 println!();
@@ -2174,6 +2190,27 @@ impl Ui {
 }
 
 // ---------- agent 循环 ----------
+/// 空响应归因：finish_reason=length 时多半是 max_tokens 被思考占满
+fn empty_hint(finish: Option<&str>, max_tokens: i64) -> String {
+    if finish == Some("length") {
+        t(
+            &format!(
+                "已用完 max_tokens={}（思考可能占满预算）。用 /settings max_tokens 调大，或换一个非推理模型",
+                max_tokens
+            ),
+            &format!(
+                "max_tokens={} exhausted (reasoning may have used it all). Raise it via /settings max_tokens, or switch to a non-reasoning model",
+                max_tokens
+            ),
+        )
+    } else {
+        t(
+            "网关返回了空内容（既无正文也无工具调用），可重试或提示它继续",
+            "gateway returned empty content (no text, no tool calls); retry or ask it to continue",
+        )
+    }
+}
+
 fn run_agent(messages: &mut Vec<Value>, cfg: &Config, ui: &mut Ui) -> Option<String> {
     let res = run_agent_inner(messages, cfg, ui);
     ui.done();
@@ -2181,12 +2218,13 @@ fn run_agent(messages: &mut Vec<Value>, cfg: &Config, ui: &mut Ui) -> Option<Str
 }
 
 fn run_agent_inner(messages: &mut Vec<Value>, cfg: &Config, ui: &mut Ui) -> Option<String> {
+    let mut empty_rounds = 0usize;
     loop {
         auto_compact(messages);
         ui.round();
         let res = chat(cfg, messages, ui);
-        let (text, calls) = match res {
-            Ok(ok) => (ok.text, ok.calls),
+        let (text, calls, finish) = match res {
+            Ok(ok) => (ok.text, ok.calls, ok.finish),
             Err(ChatErr::Interrupted) => {
                 ui.interrupt();
                 return None;
@@ -2196,6 +2234,38 @@ fn run_agent_inner(messages: &mut Vec<Value>, cfg: &Config, ui: &mut Ui) -> Opti
                 return None;
             }
         };
+        // 模型只回了思考或空内容：不静默结束本轮，重试两次后明确报错
+        if text.is_none() && calls.is_none() {
+            empty_rounds += 1;
+            ui.stop_sp();
+            ui.collapse_think();
+            if empty_rounds <= 2 {
+                println!(
+                    "{}",
+                    tc(
+                        YELLOW,
+                        &t(
+                            &format!("  ⚠ 模型返回空响应，自动重试 {}/2…", empty_rounds),
+                            &format!("  ⚠ Empty model response, retrying {}/2…", empty_rounds)
+                        )
+                    )
+                );
+                continue;
+            }
+            let why = empty_hint(finish.as_deref(), cfg.max_tokens);
+            println!(
+                "{}",
+                tc(
+                    RED,
+                    &t(
+                        &format!("  ✗ 本轮没有产出：{}", why),
+                        &format!("  ✗ No output this turn: {}", why)
+                    )
+                )
+            );
+            return None;
+        }
+        empty_rounds = 0;
         let mut msg = json!({"role": "assistant", "content": text.clone().unwrap_or_default()});
         if let Some(calls) = calls {
             msg["tool_calls"] = Value::Array(calls.clone());
@@ -4278,6 +4348,17 @@ mod tests {
         assert_eq!(url, "https://gh/x/si-linux-x86_64");
         assert_eq!(with_mirror("https://gh-proxy.com/", &url), "https://gh-proxy.com/https://gh/x/si-linux-x86_64");
         assert_eq!(with_mirror("", &url), url);
+    }
+
+    #[test]
+    fn empty_response_hint_explains_cause() {
+        set_lang("zh");
+        assert!(empty_hint(Some("length"), 8192).contains("8192"));
+        assert!(empty_hint(Some("stop"), 8192).contains("空内容"));
+        assert!(empty_hint(None, 4096).contains("4096") == false);
+        set_lang("en");
+        assert!(empty_hint(Some("length"), 8192).contains("max_tokens=8192"));
+        set_lang("zh");
     }
 
     #[test]
