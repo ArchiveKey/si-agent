@@ -24,11 +24,38 @@ Rust 实现，核心逻辑在 `src/main.rs`，编译产物是单个可执行文�
 
 ## 安装
 
+一键安装（Linux / macOS，自动识别 x86_64 / aarch64，测速选择 GitHub 镜像）：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/ArchiveKey/si-agent/main/install.sh | sh
+```
+
+国内网络可用镜像（二选一）：
+
+```bash
+curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/ArchiveKey/si-agent/main/install.sh | sh
+curl -fsSL https://ghfast.top/https://raw.githubusercontent.com/ArchiveKey/si-agent/main/install.sh | sh
+```
+
+可选环境变量：`SI_INSTALL_DIR`（默认 `~/.local/bin`）、`SI_VERSION`（默认 `latest`）。
+安装后 `si --update` 会按当前系统和架构自动匹配对应 Release 资产并更新。
+
+支持的平台（Release 提供原始二进制和 `.tar.gz` 安装包）：
+
+| 系统 | 架构 | 资产 |
+|---|---|---|
+| Linux | x86_64 | `si-linux-x86_64` |
+| Linux | aarch64 | `si-linux-aarch64` |
+| macOS | x86_64 | `si-macos-x86_64` |
+| macOS | aarch64 | `si-macos-aarch64` |
+
+从源码构建：
+
 ```bash
 git clone https://github.com/ArchiveKey/si-agent.git
 cd si-agent
 cargo build --release
-sudo ln -sf "$PWD/target/release/si" /usr/local/bin/si   # 或 ln -sf "$PWD/target/release/si" ~/.local/bin/si
+sudo ln -sf "$PWD/target/release/si" /usr/local/bin/si
 ```
 
 也可以 `cargo install --path .`。

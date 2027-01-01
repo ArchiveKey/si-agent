@@ -1050,7 +1050,9 @@ fn task_status(meta: &TaskMeta) -> (String, Option<i32>) {
             .and_then(|s| s.trim().parse::<i32>().ok());
         return ("完成".into(), code);
     }
-    if Path::new(&format!("/proc/{}", meta.pid)).exists() {
+    let alive = unsafe { libc::kill(meta.pid as i32, 0) } == 0
+        || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
+    if alive {
         return ("运行中".into(), None);
     }
     ("已退出(异常终止)".into(), None)
@@ -1565,7 +1567,7 @@ fn dispatch(name: &str, args: &Value) -> Result<String, ToolErr> {
     }
 }
 
-const SYSTEM_PROMPT: &str = "你是 si，直接运行在用户 Linux 终端的 CLI agent，在用户真实 shell 中执行（无沙箱，改动作用于本机）。
+const SYSTEM_PROMPT: &str = "你是 si，直接运行在用户终端里的 CLI agent（Linux/macOS），在用户真实 shell 中执行（无沙箱，改动作用于本机）。
 
 工具：
 - bash：执行 shell 命令（管道、脚本、curl 等）。工作目录跨命令保持；默认 120s 超时，编译/下载/训练等耗时任务用 run_in_background=true，再读日志跟进。
@@ -3035,18 +3037,30 @@ fn with_mirror(prefix: &str, url: &str) -> String {
     }
 }
 
-/// 从 releases/latest 的 JSON 取 (tag, 资产下载 URL)
+/// 当前平台对应的 release 资产名
+fn platform_asset() -> &'static str {
+    if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        "si-linux-x86_64"
+    } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+        "si-linux-aarch64"
+    } else if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
+        "si-macos-x86_64"
+    } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        "si-macos-aarch64"
+    } else {
+        "si"
+    }
+}
+
+/// 从 releases/latest 的 JSON 取 (tag, 当前平台资产下载 URL)
 fn pick_asset(v: &Value) -> Option<(String, String)> {
     let tag = v["tag_name"].as_str()?.to_string();
     let assets = v["assets"].as_array()?;
+    let want = platform_asset();
     let pick = assets
         .iter()
-        .find(|a| {
-            a["name"]
-                .as_str()
-                .map(|n| n.contains("linux-x86_64") || n == "si")
-                .unwrap_or(false)
-        })
+        .find(|a| a["name"].as_str() == Some(want))
+        .or_else(|| assets.iter().find(|a| a["name"].as_str() == Some("si")))
         .or_else(|| assets.first())?;
     Some((tag, pick["browser_download_url"].as_str()?.to_string()))
 }

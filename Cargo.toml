@@ -1,6 +1,6 @@
 [package]
 name = "si-agent"
-version = "0.3.2"
+version = "0.3.3"
 edition = "2021"
 description = "终端 CLI agent：bash + bing 搜索 + 文件读写 + 后台任务，OpenAI 兼容网关接入"
 license = "MIT"
