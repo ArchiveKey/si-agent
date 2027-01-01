@@ -23,7 +23,8 @@ Rust 实现，核心逻辑在 `src/main.rs`，编译产物是单个可执行文�
 - **自更新**：`si --update` 或 `/update` 检查 GitHub Release 新版本，自动对多个 GitHub 镜像测速并选最快下载替换自身
 - **多平台**：Linux / macOS / Windows 预编译，GitHub Actions 自动构建发布，`install.sh` / `install.ps1` 一键安装
 - **会话管理**：每段会话自动归档到 `~/.local/share/si/sessions/`，`/sessions` 打开全屏交互列表选择/切换/删除历史会话，`/new` 归档当前会话并开新会话
-- **内置 gateway（接入 QQ）**：`si --serve` 起一个 HTTP 服务，既提供 OpenAI 兼容 `/v1/chat/completions`，也提供 OneBot v11 `/onebot` 上报入口接 QQ（NapCat / Lagrange）；回复末尾自动附工具调用轨迹
+- **QQ 官方机器人**：`si --qq` 绑定自己的机器人应用（AppID/AppSecret 存本地，独立机器人账号，不用登录个人号），开机自启；私聊/群 @ 自动回复，回复末尾自动附工具调用轨迹
+- **内置 gateway**：`si --serve` 起一个 HTTP 服务，提供 OpenAI 兼容 `/v1/chat/completions`，同时跑 QQ 官方机器人；另保留 OneBot v11 `/onebot` 上报入口
 
 ## 安装
 
@@ -83,7 +84,8 @@ si --jobs              # 后台任务列表
 si --logs <id>         # 查看后台任务日志
 si --kill <id>         # 停止后台任务
 si --update            # 检查新版本并自动更新（镜像测速选最快）
-si --serve             # 启动内置 gateway（OpenAI 兼容 + OneBot v11，默认 127.0.0.1:8787）
+si --serve             # 启动内置 gateway（OpenAI 兼容 + QQ 官方机器人，默认 127.0.0.1:8787）
+si --qq                # 绑定自己的 QQ 官方机器人（AppID/AppSecret）并设为开机自启
 si --serve 0.0.0.0     # 监听所有网卡（局域网 / 公网可访问）
 si --version           # 显示版本
 ```
@@ -102,36 +104,35 @@ si --version           # 显示版本
 配置（`/settings` 或 `config.json`）：
 
 - `gateway_port`：监听端口，默认 `8787`
-- `onebot_api`：OneBot HTTP API 地址，如 `http://127.0.0.1:3000`（NapCat / Lagrange）；留空则只收不回
-- `onebot_token`：OneBot 的 access token（可选）
+- `qq_app_id` / `qq_app_secret`：QQ 官方机器人的 AppID 与 AppSecret（`si --qq` 写入）
+- `onebot_api` / `onebot_token`：可选，兼容任何 OneBot v11 实现的 HTTP API
 
-QQ 端配置（以 NapCat 为例）：HTTP 服务端开启，`HTTP 上报` 地址填 `http://127.0.0.1:8787/onebot`；私聊与群聊都会自动回复，回复末尾带 `🔧 工具调用` 列表。
+### 接入 QQ（官方机器人，不用自己的大号）
 
-### 一条命令接入 QQ（扫码即用）
-
-本机已装好 NapCat 时，直接：
+先在 [q.qq.com](https://q.qq.com/) 创建一个机器人应用（机器人是独立账号，头像带「机器人」标识），拿到 AppID 与 AppSecret，然后在「功能配置」开启私聊/群聊，并把要测试的 QQ 加进沙箱白名单。拿到凭据后：
 
 ```bash
 si --qq
 ```
 
-它会依次完成：
+它会：
 
-1. 确保 `napcat.service` 已启动；
-2. 打印 NapCat 登录二维码的文件路径（默认 `~/napcat/qq/resources/app/napcat/cache/qrcode.png`），用手机 QQ 扫码即可；二维码过期会自动刷新，终端只提示“已刷新”，不在终端画二维码；
-3. 登录成功后从 `onebot11_<uin>.json` 读出 OneBot HTTP 地址与 token，写进 `~/.config/si/config.json`；
-4. 自动往 NapCat 配置里加一条 `si-gateway` 上报地址（`http://127.0.0.1:8787/onebot`）并重启 NapCat 生效；
-5. 生成 `~/.config/systemd/user/si-gateway.service`，`enable + restart`，实现**开机自启**。
+1. 交互式提示输入 AppID 与 AppSecret（也可以先 `/settings qq_app_id <值>`、`/settings qq_app_secret <值>`）；
+2. 真实校验：`getAppAccessToken` → `/gateway` → WebSocket Identify → 等到 `READY`，并打印机器人名称与 id；
+3. 凭据写入 `~/.config/si/config.json`（只读 si 自己的配置，不碰其他工具的凭据）；
+4. 生成 `~/.config/systemd/user/si-gateway.service`，`enable + restart`，实现**开机自启**（unit 里跑 `si --serve`，gateway 与机器人同一个进程）。
 
-完成后用任意 QQ 给它发消息就会自动回复。安装位置可用 `SI_NAPCAT_DIR` 覆盖（默认 `~/napcat`）。
+之后在 QQ 里私聊这个机器人，或在群里 @它，就会自动回复，回复末尾带 `🔧 工具调用` 轨迹。
 
-只想要开机自启、不重跑扫码：
+管理自启：
 
 ```bash
 si --service install     # 写 unit + enable + restart
-si --service status      # 查看是否 active / enabled
+si --service status      # 查看 active / enabled / 已绑定机器人
 si --service uninstall   # 停用并删除 unit
 ```
+
+协议细节：QQ 开放平台 API v2（`https://api.sgroup.qq.com`），intents = C2C(1<<25) | 群 @(1<<30) | 频道私信(1<<12) | 频道消息(1<<26)，带心跳与断线重连；本地自建测试网关可用 `SI_QQ_API_BASE` / `SI_QQ_TOKEN_URL` 覆盖。
 
 ### REPL 内命令
 
@@ -139,7 +140,7 @@ si --service uninstall   # 停用并删除 unit
 |---|---|
 | `/models [关键词]` | 列出可用模型 |
 | `/model [id]` | 切换模型（持久保存）；不带参数打开带搜索的交互式选择列表 |
-| `/settings [项 值]` | 查看/修改设置（`lang`、`show_thinking`、`model`、`max_tokens`、`base_url`、`api_key`）；不带参数打开交互式设置界面，Enter 打开选项列表进行选择 |
+| `/settings [项 值]` | 查看/修改设置（`lang`、`show_thinking`、`model`、`max_tokens`、`base_url`、`api_key`、`gateway_port`、`qq_app_id`、`qq_app_secret`、`onebot_api`、`onebot_token`）；不带参数打开交互式设置界面，Enter 打开选项列表进行选择 |
 | `/update` | 检查并自动更新到最新 Release（GitHub 镜像测速选最快） |
 | `/search <关键词>` | 直接 Bing 搜索（不走模型） |
 | `/think [on\|off]` | 查看上一轮思考过程全文 / 开关实时显示（Cline 式：流式显示，显示完自动收起为一行摘要） |
