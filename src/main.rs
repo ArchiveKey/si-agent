@@ -31,6 +31,10 @@ const YELLOW: &str = "33";
 const RED: &str = "31";
 const MAG: &str = "35";
 
+// 标准流 fd（libc 只在 unix 提供 STDIN_FILENO/STDOUT_FILENO）
+const FD_STDIN: i32 = 0;
+const FD_STDOUT: i32 = 1;
+
 // ---------- 多语言 ----------
 static LANG_EN: AtomicBool = AtomicBool::new(false);
 
@@ -251,7 +255,7 @@ fn term_size() -> (usize, usize) {
     #[cfg(unix)]
     {
         let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
-        let ok = unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut ws) } == 0;
+        let ok = unsafe { libc::ioctl(FD_STDOUT, libc::TIOCGWINSZ, &mut ws) } == 0;
         if ok && ws.ws_col > 0 && ws.ws_row > 0 {
             return (ws.ws_col as usize, ws.ws_row as usize);
         }
@@ -1834,7 +1838,7 @@ fn fit_plain(s: &str, cols: usize) -> String {
 
 /// 在终端底部固定区域绘制菜单，不参与上方对话滚动。
 fn draw_menu() {
-    if !menu_enabled().load(Ordering::Relaxed) || !is_tty(libc::STDOUT_FILENO) {
+    if !menu_enabled().load(Ordering::Relaxed) || !is_tty(FD_STDOUT) {
         return;
     }
     let (cols, rows) = term_size();
@@ -1917,7 +1921,7 @@ fn draw_menu() {
 
 /// 进入固定菜单模式：底部 MENU_ROWS 行不滚动，上方为滚动区域（滚动历史进 scrollback）。
 fn menu_enter() {
-    if !is_tty(libc::STDOUT_FILENO) {
+    if !is_tty(FD_STDOUT) {
         return;
     }
     let (_, rows) = term_size();
@@ -3096,7 +3100,7 @@ fn cmd_settings(cfg: &mut Config, rest: &str) {
         }
         return;
     }
-    if is_tty(libc::STDIN_FILENO) {
+    if is_tty(FD_STDIN) {
         settings_screen(cfg);
         return;
     }
@@ -3383,7 +3387,7 @@ fn handle_slash(line: &str, cfg: &mut Config, messages: &mut Vec<Value>) -> bool
                     "{}",
                     tc(GREEN, &t(&format!("模型已切换并保存: {}", rest), &format!("Model switched and saved: {}", rest)))
                 );
-            } else if is_tty(libc::STDIN_FILENO) {
+            } else if is_tty(FD_STDIN) {
                 pick_model(cfg);
                 draw_menu();
             } else {
@@ -3475,7 +3479,7 @@ fn handle_slash(line: &str, cfg: &mut Config, messages: &mut Vec<Value>) -> bool
             println!("{}", tc(DIM, &t("已清空对话", "Conversation cleared")));
         }
         "/sessions" => {
-            if is_tty(libc::STDIN_FILENO) {
+            if is_tty(FD_STDIN) {
                 pick_session(messages);
                 draw_menu();
             } else {
@@ -3713,7 +3717,7 @@ fn repl(cfg: &mut Config, mut messages: Vec<Value>) {
     if user_turns(&messages) == 0 {
         archive_stale_current();
     }
-    let tty = is_tty(libc::STDIN_FILENO);
+    let tty = is_tty(FD_STDIN);
     if tty {
         menu_init(cfg);
         menu_enter();

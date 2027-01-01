@@ -19,10 +19,10 @@ jobs:
             runner: ubuntu-24.04-arm
             target: aarch64-unknown-linux-musl
           - asset: si-macos-x86_64
-            runner: macos-14
+            runner: macos-latest
             target: x86_64-apple-darwin
           - asset: si-macos-aarch64
-            runner: macos-14
+            runner: macos-latest
             target: aarch64-apple-darwin
           - asset: si-windows-x86_64.exe
             runner: windows-latest
@@ -40,10 +40,10 @@ jobs:
           if [ "$RUNNER_OS" = "Linux" ]; then
             sudo apt-get update -qq
             sudo apt-get install -y -qq musl-tools
-            upper=$(echo "$tgt" | tr 'a-z-' 'A-Z_')
-            export "CARGO_TARGET_${upper}_LINKER=musl-gcc"
-            export "CC_${tgt}=musl-gcc"
-            export "CC_$(echo "$tgt" | tr '-' '_')=musl-gcc"
+            under=$(echo "$tgt" | tr 'a-z-' 'A-Z_')
+            export "CARGO_TARGET_${under}_LINKER=musl-gcc"
+            export "CC_${under}=musl-gcc"
+            export "AR_${under}=ar"
           fi
           cargo build --release --target "$tgt"
           mkdir -p dist pkg
