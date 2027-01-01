@@ -19,7 +19,7 @@ Rust 实现，核心逻辑在 `src/main.rs`，编译产物是单个可执行文�
 - **底部固定菜单**：终端底部 5 行固定不滚动，一直显示当前模型/网关、实时 tok/s 与耗时、上下文占用进度条、待办清单；上方对话区正常滚动，历史进终端 scrollback 可回看
 - **上下文自动压缩**：用量超过模型上下文上限 70% 时自动把最早若干轮摘要进 system 消息、只保留最近 3 轮，并裁剪早期工具输出
 - **多语言**：界面支持中文 / English（`lang` 设置或 `SI_LANG` 环境变量），菜单、提示符、帮助、状态输出随语言切换
-- **设置**：`/settings` 打开全屏设置界面（语言、思考显示、模型、max_tokens、base_url、api_key），或 `/settings <项> <值>` 直接修改并持久保存
+- **设置**：`/settings` 打开全屏设置界面，选中项按 Enter 打开选项列表交互选择（语言、开/关、max_tokens 预设、模型列表），也可自定义输入；或 `/settings <项> <值>` 直接修改并持久保存
 - **自更新**：`si --update` 或 `/update` 检查 GitHub Release 新版本，自动对多个 GitHub 镜像测速并选最快下载替换自身
 
 ## 安装
@@ -54,7 +54,7 @@ si --version           # 显示版本
 |---|---|
 | `/models [关键词]` | 列出可用模型 |
 | `/model [id]` | 切换模型（持久保存）；不带参数打开带搜索的交互式选择列表 |
-| `/settings [项 值]` | 查看/修改设置（`lang`、`show_thinking`、`model`、`max_tokens`、`base_url`、`api_key`）；不带参数打开交互式设置界面 |
+| `/settings [项 值]` | 查看/修改设置（`lang`、`show_thinking`、`model`、`max_tokens`、`base_url`、`api_key`）；不带参数打开交互式设置界面，Enter 打开选项列表进行选择 |
 | `/update` | 检查并自动更新到最新 Release（GitHub 镜像测速选最快） |
 | `/search <关键词>` | 直接 Bing 搜索（不走模型） |
 | `/think [on\|off]` | 查看上一轮思考过程全文 / 开关实时显示（Cline 式：流式显示，显示完自动收起为一行摘要） |

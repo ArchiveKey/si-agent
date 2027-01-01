@@ -2638,7 +2638,39 @@ fn cmd_settings(cfg: &mut Config, rest: &str) {
     }
 }
 
-/// 全屏交互式设置：↑↓ 选择，Enter 切换布尔/语言或编辑文本，model 行打开模型选择器。
+/// 某设置项的可选值列表 (显示文本, 值)；值 "__edit__" 表示转到手动输入。
+fn setting_choices(cfg: &Config, key: &str) -> Vec<(String, String)> {
+    let cur = setting_value(cfg, key);
+    match key {
+        "lang" => vec![
+            ("中文 (zh)".into(), "zh".into()),
+            ("English (en)".into(), "en".into()),
+        ],
+        "show_thinking" => vec![("on".into(), "on".into()), ("off".into(), "off".into())],
+        "max_tokens" => {
+            let mut v: Vec<(String, String)> = ["2048", "4096", "8192", "16384", "32768", "65536"]
+                .iter()
+                .map(|s| (s.to_string(), s.to_string()))
+                .collect();
+            if !v.iter().any(|(_, val)| *val == cur) {
+                v.push((cur.clone(), cur.clone()));
+            }
+            v.push((t("自定义…", "Custom…"), "__edit__".into()));
+            v
+        }
+        "base_url" => vec![
+            (format!("{} {}", cur, t("(当前)", "(current)")), cur.clone()),
+            (t("自定义…", "Custom…"), "__edit__".into()),
+        ],
+        "api_key" => vec![
+            (t("输入新值…", "Enter new key…"), "__edit__".into()),
+            (t("清空 api_key", "Clear api_key"), String::new()),
+        ],
+        _ => vec![(cur.clone(), cur.clone())],
+    }
+}
+
+/// 全屏交互式设置：上层选设置项，Enter 打开选项列表交互选择；Esc 返回/退出。
 fn settings_screen(cfg: &mut Config) {
     let mut out = std::io::stdout();
     let _alt = match AltScreen::enter() {
@@ -2653,25 +2685,54 @@ fn settings_screen(cfg: &mut Config) {
     };
     let mut sel = 0usize;
     let mut editing: Option<String> = None;
+    // (设置项索引, 选项索引, 选项列表)
+    let mut chooser: Option<(usize, usize, Vec<(String, String)>)> = None;
+    let mut msg: Option<String> = None;
     let mut open_model = false;
     loop {
         let (cols, term_rows) = crossterm::terminal::size().unwrap_or((80, 24));
         let _ = queue!(out, cursor::MoveTo(0, 0), Clear(ClearType::All));
-        let _ = queue!(
-            out,
-            Print(tc(
-                CYAN,
-                &t("设置 · ↑↓ 移动 · Enter 修改/切换 · Esc 退出", "Settings · ↑↓ move · Enter edit/toggle · Esc exit")
-            ))
-        );
-        for (i, k) in SETTING_KEYS.iter().enumerate() {
-            let line = format!("{} = {}", pad(k, 14), setting_value(cfg, k));
-            let line: String = line.chars().take(cols.saturating_sub(1) as usize).collect();
-            let _ = queue!(out, cursor::MoveTo(0, (i + 2) as u16), Clear(ClearType::CurrentLine));
-            if i == sel {
-                let _ = queue!(out, SetAttribute(Attribute::Reverse), Print(format!(" {}", line)), SetAttribute(Attribute::Reset));
-            } else {
-                let _ = queue!(out, Print(format!(" {}", line)));
+        if let Some((ki, ci, opts)) = &chooser {
+            let key = SETTING_KEYS[*ki];
+            let _ = queue!(
+                out,
+                Print(tc(
+                    CYAN,
+                    &t(
+                        &format!("设置 / {} · ↑↓ 选择 · Enter 确认 · Esc 返回", key),
+                        &format!("Settings / {} · ↑↓ select · Enter confirm · Esc back", key),
+                    )
+                ))
+            );
+            let cur = setting_value(cfg, key);
+            for (i, (label, val)) in opts.iter().enumerate() {
+                let mark = if *val == cur && val != "__edit__" { "●" } else { " " };
+                let line = format!(" {} {}", mark, label);
+                let line: String = line.chars().take(cols.saturating_sub(1) as usize).collect();
+                let _ = queue!(out, cursor::MoveTo(0, (i + 2) as u16), Clear(ClearType::CurrentLine));
+                if i == *ci {
+                    let _ = queue!(out, SetAttribute(Attribute::Reverse), Print(format!(" {}", line)), SetAttribute(Attribute::Reset));
+                } else {
+                    let _ = queue!(out, Print(format!(" {}", line)));
+                }
+            }
+        } else {
+            let _ = queue!(
+                out,
+                Print(tc(
+                    CYAN,
+                    &t("设置 · ↑↓ 移动 · Enter 选择 · Esc 退出", "Settings · ↑↓ move · Enter select · Esc exit")
+                ))
+            );
+            for (i, k) in SETTING_KEYS.iter().enumerate() {
+                let line = format!("{} = {}", pad(k, 14), setting_value(cfg, k));
+                let line: String = line.chars().take(cols.saturating_sub(1) as usize).collect();
+                let _ = queue!(out, cursor::MoveTo(0, (i + 2) as u16), Clear(ClearType::CurrentLine));
+                if i == sel {
+                    let _ = queue!(out, SetAttribute(Attribute::Reverse), Print(format!(" {}", line)), SetAttribute(Attribute::Reset));
+                } else {
+                    let _ = queue!(out, Print(format!(" {}", line)));
+                }
             }
         }
         if let Some(buf) = &editing {
@@ -2686,12 +2747,19 @@ fn settings_screen(cfg: &mut Config) {
                 cursor::MoveTo(col, term_rows.saturating_sub(1))
             );
         } else {
+            let hint = match &msg {
+                Some(m) => m.clone(),
+                None => t(
+                    "设置保存在 ~/.config/si/config.json · Enter 打开选项",
+                    "Settings saved in ~/.config/si/config.json · Enter opens choices",
+                ),
+            };
             let _ = queue!(
                 out,
                 cursor::MoveTo(0, term_rows.saturating_sub(1)),
                 Clear(ClearType::CurrentLine),
                 cursor::Hide,
-                Print(tc(DIM, &t("设置保存在 ~/.config/si/config.json", "Settings saved in ~/.config/si/config.json")))
+                Print(tc(DIM, &hint))
             );
         }
         let _ = out.flush();
@@ -2703,9 +2771,10 @@ fn settings_screen(cfg: &mut Config) {
                         KeyCode::Enter => {
                             let v = buf.trim();
                             if !v.is_empty() {
-                                if let Err(e) = apply_setting(cfg, SETTING_KEYS[sel], v) {
-                                    println!("{}", tc(RED, &e));
-                                }
+                                msg = Some(match apply_setting(cfg, SETTING_KEYS[sel], v) {
+                                    Ok(m) => m,
+                                    Err(e) => e,
+                                });
                             }
                         }
                         KeyCode::Backspace => {
@@ -2723,27 +2792,48 @@ fn settings_screen(cfg: &mut Config) {
                     }
                     continue;
                 }
+                if let Some((ki, mut ci, opts)) = chooser.take() {
+                    match k.code {
+                        KeyCode::Esc => {}
+                        KeyCode::Up => {
+                            ci = if ci == 0 { opts.len() - 1 } else { ci - 1 };
+                            chooser = Some((ki, ci, opts));
+                        }
+                        KeyCode::Down => {
+                            ci = (ci + 1) % opts.len();
+                            chooser = Some((ki, ci, opts));
+                        }
+                        KeyCode::Enter => {
+                            let key = SETTING_KEYS[ki];
+                            let val = opts[ci].1.clone();
+                            if val == "__edit__" {
+                                editing = Some(if key == "api_key" { String::new() } else { setting_value(cfg, key) });
+                            } else {
+                                msg = Some(match apply_setting(cfg, key, &val) {
+                                    Ok(m) => m,
+                                    Err(e) => e,
+                                });
+                            }
+                        }
+                        _ => chooser = Some((ki, ci, opts)),
+                    }
+                    continue;
+                }
+                msg = None;
                 match k.code {
                     KeyCode::Esc => break,
                     KeyCode::Up => sel = if sel == 0 { SETTING_KEYS.len() - 1 } else { sel - 1 },
                     KeyCode::Down => sel = (sel + 1) % SETTING_KEYS.len(),
                     KeyCode::Enter => {
                         let key = SETTING_KEYS[sel];
-                        match key {
-                            "lang" => {
-                                let next = if cfg.lang == "en" { "zh" } else { "en" };
-                                let _ = apply_setting(cfg, "lang", next);
-                            }
-                            "show_thinking" => {
-                                let next = if cfg.show_thinking { "off" } else { "on" };
-                                let _ = apply_setting(cfg, "show_thinking", next);
-                            }
-                            "model" => {
-                                open_model = true;
-                                break;
-                            }
-                            _ => editing = Some(setting_value(cfg, key)),
+                        if key == "model" {
+                            open_model = true;
+                            break;
                         }
+                        let opts = setting_choices(cfg, key);
+                        let cur = setting_value(cfg, key);
+                        let ci = opts.iter().position(|(_, v)| *v == cur).unwrap_or(0);
+                        chooser = Some((sel, ci, opts));
                     }
                     _ => {}
                 }
@@ -3428,6 +3518,18 @@ mod tests {
         assert_eq!(url, "https://gh/x/si-linux-x86_64");
         assert_eq!(with_mirror("https://gh-proxy.com/", &url), "https://gh-proxy.com/https://gh/x/si-linux-x86_64");
         assert_eq!(with_mirror("", &url), url);
+    }
+
+    #[test]
+    fn settings_choices_offer_options() {
+        let cfg = Config::default();
+        let lang = setting_choices(&cfg, "lang");
+        assert!(lang.iter().any(|(_, v)| v == "zh"));
+        assert!(lang.iter().any(|(_, v)| v == "en"));
+        let mt = setting_choices(&cfg, "max_tokens");
+        assert!(mt.iter().any(|(_, v)| v == "8192"));
+        assert!(mt.iter().any(|(_, v)| v == "__edit__"));
+        assert_eq!(setting_choices(&cfg, "show_thinking").len(), 2);
     }
 
     #[test]
