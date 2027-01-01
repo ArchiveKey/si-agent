@@ -1,6 +1,6 @@
 [package]
 name = "si-agent"
-version = "0.4.0"
+version = "0.4.1"
 edition = "2024"
 description = "终端 CLI agent：bash + bing 搜索 + 文件读写 + 后台任务，OpenAI 兼容网关接入"
 license = "MIT"
@@ -19,6 +19,8 @@ crossterm = "0.28"
 signal-hook = "0.3"
 libc = "0.2"
 tungstenite = { version = "0.30.0", features = ["rustls-tls-webpki-roots"] }
+aes-gcm = "0.11.1"
+base64 = "0.23.1"
 
 [profile.release]
 strip = true

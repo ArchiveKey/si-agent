@@ -107,22 +107,23 @@ si --version           # 显示版本
 - `qq_app_id` / `qq_app_secret`：QQ 官方机器人的 AppID 与 AppSecret（`si --qq` 写入）
 - `onebot_api` / `onebot_token`：可选，兼容任何 OneBot v11 实现的 HTTP API
 
-### 接入 QQ（官方机器人，不用自己的大号）
-
-先在 [q.qq.com](https://q.qq.com/) 创建一个机器人应用（机器人是独立账号，头像带「机器人」标识），拿到 AppID 与 AppSecret，然后在「功能配置」开启私聊/群聊，并把要测试的 QQ 加进沙箱白名单。拿到凭据后：
+### 接入 QQ（官方机器人，扫个码就行）
 
 ```bash
 si --qq
 ```
 
-它会：
+直接扫终端里给出的二维码（`~/.config/si/qq-connect.png`，或直接用手机 QQ 打开打印出来的链接）：腾讯会**自动创建并绑定一个机器人**（独立机器人账号，头像带「机器人」标识，不用你的大号），AppSecret 用本机生成的 AES-256 密钥加密回传，只有本地能解。
 
-1. 交互式提示输入 AppID 与 AppSecret（也可以先 `/settings qq_app_id <值>`、`/settings qq_app_secret <值>`）；
-2. 真实校验：`getAppAccessToken` → `/gateway` → WebSocket Identify → 等到 `READY`，并打印机器人名称与 id；
-3. 凭据写入 `~/.config/si/config.json`（只读 si 自己的配置，不碰其他工具的凭据）；
-4. 生成 `~/.config/systemd/user/si-gateway.service`，`enable + restart`，实现**开机自启**（unit 里跑 `si --serve`，gateway 与机器人同一个进程）。
+整套流程对齐 Hermes 的 `qqbot` 插件：`/lite/create_bind_task` 建任务 → 轮询 `/lite/poll_bind_result` → AES-256-GCM 解密 AppSecret（二维码过期自动刷新，最多 3 次）。
 
-之后在 QQ 里私聊这个机器人，或在群里 @它，就会自动回复，回复末尾带 `🔧 工具调用` 轨迹。
+拿到凭据后它会：
+
+1. 真实校验：`getAppAccessToken` → `/gateway` → WebSocket Identify → 等 `READY`，打印机器人名称与 id；
+2. 写入 `~/.config/si/config.json`（只存自己的凭据，不读其他工具的配置）；
+3. 生成 `~/.config/systemd/user/si-gateway.service`，`enable + restart`，实现**开机自启**。
+
+扫码不成（或已有 AppID/AppSecret）时会退到手动输入。之后在 QQ 里私聊这个机器人，或在群里 @它，就会自动回复，回复末尾带 `🔧 工具调用` 轨迹。
 
 管理自启：
 

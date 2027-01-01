@@ -4859,6 +4859,194 @@ fn qq_bot_once(cfg: &Config) -> Result<(), String> {
     }
 }
 
+// ---------- QQ 机器人扫码创建（对齐 Hermes qqbot/onboard.py） ----------
+const QQ_ONBOARD_CREATE: &str = "/lite/create_bind_task";
+const QQ_ONBOARD_POLL: &str = "/lite/poll_bind_result";
+
+fn qq_portal_host() -> String {
+    env::var("SI_QQ_PORTAL_HOST")
+        .or_else(|_| env::var("QQ_PORTAL_HOST"))
+        .unwrap_or_else(|_| "q.qq.com".to_string())
+}
+
+fn qq_portal_post(path: &str, payload: &Value) -> Result<Value, String> {
+    // q.qq.com 必须要 Accept: application/json，否则回 JS 反爬页
+    let resp = qq_agent()
+        .post(&format!("https://{}{}", qq_portal_host(), path))
+        .set("Content-Type", "application/json")
+        .set("Accept", "application/json")
+        .set("User-Agent", QQ_UA)
+        .send_string(&payload.to_string())
+        .map_err(|e| format!("{} 请求失败: {}", path, e))?;
+    let v: Value = resp
+        .into_json()
+        .map_err(|e| format!("{} 响应不是 JSON: {}", path, e))?;
+    if v["retcode"].as_i64().unwrap_or(-1) != 0 {
+        return Err(format!(
+            "{} 失败: {}",
+            path,
+            v["msg"].as_str().unwrap_or("unknown")
+        ));
+    }
+    Ok(v["data"].clone())
+}
+
+/// 本地生成的 AES-256 密钥（base64），随创建任务传给腾讯，只用来解回 AppSecret
+fn qq_bind_key() -> Result<String, String> {
+    use base64::Engine;
+    use std::io::Read as _;
+    let mut b = [0u8; 32];
+    fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut b))
+        .map_err(|e| format!("读取 /dev/urandom 失败: {}", e))?;
+    Ok(base64::engine::general_purpose::STANDARD.encode(b))
+}
+
+/// bot_encrypt_secret = base64(IV(12) ‖ ciphertext ‖ tag(16))
+fn qq_decrypt_secret(enc_b64: &str, key_b64: &str) -> Result<String, String> {
+    use aes_gcm::aead::{Aead, KeyInit};
+    use base64::Engine;
+    let eng = base64::engine::general_purpose::STANDARD;
+    let raw = eng
+        .decode(enc_b64)
+        .map_err(|e| format!("密文 base64 解码失败: {}", e))?;
+    let key = eng
+        .decode(key_b64)
+        .map_err(|e| format!("密钥解码失败: {}", e))?;
+    if raw.len() < 28 {
+        return Err("密文长度不足".to_string());
+    }
+    let cipher = aes_gcm::Aes256Gcm::new_from_slice(&key).map_err(|e| e.to_string())?;
+    let nonce = aes_gcm::Nonce::try_from(&raw[..12]).map_err(|_| "nonce 长度不对".to_string())?;
+    let pt = cipher
+        .decrypt(&nonce, &raw[12..])
+        .map_err(|_| t("解密 AppSecret 失败（密钥不匹配）", "failed to decrypt AppSecret (key mismatch)"))?;
+    String::from_utf8(pt).map_err(|e| e.to_string())
+}
+
+fn qq_qr_png(url: &str) -> Option<PathBuf> {
+    let p = conf_dir().join("qq-connect.png");
+    if let Some(d) = p.parent() {
+        let _ = fs::create_dir_all(d);
+    }
+    let ok = Command::new("qrencode")
+        .arg("-o")
+        .arg(&p)
+        .arg("-s")
+        .arg("6")
+        .arg(url)
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    ok.then_some(p)
+}
+
+/// 扫码创建机器人：create_bind_task → 给二维码 → 轮询 → 解密 AppSecret
+fn qq_qr_register(secs: u64) -> Result<(String, String), String> {
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    let mut refreshes = 0;
+    loop {
+        let key = qq_bind_key()?;
+        let data = qq_portal_post(QQ_ONBOARD_CREATE, &json!({"key": key}))?;
+        let task_id = data["task_id"].as_str().unwrap_or("").to_string();
+        if task_id.is_empty() {
+            return Err("create_bind_task 没有返回 task_id".to_string());
+        }
+        let url = format!(
+            "https://{}/qqbot/openclaw/connect.html?task_id={}&_wv=2&source=si",
+            qq_portal_host(),
+            task_id
+        );
+        println!(
+            "{}",
+            tc(
+                CYAN,
+                &t(
+                    "用手机 QQ 扫码即可自动创建并绑定一个机器人（独立机器人账号，头像带「机器人」标识，不用你的大号）",
+                    "Scan with QQ on your phone to auto-create and bind a bot (a separate bot account, not your personal one)"
+                )
+            )
+        );
+        match qq_qr_png(&url) {
+            Some(p) => println!(
+                "{}",
+                t(
+                    &format!("二维码图片: {}（或直接在手机 QQ 里打开下面的链接）", p.display()),
+                    &format!("QR image: {} (or open the link below in QQ)", p.display())
+                )
+            ),
+            None => println!(
+                "{}",
+                t(
+                    "没装 qrencode，直接在手机 QQ 里打开下面的链接",
+                    "qrencode not installed; open the link below in QQ"
+                )
+            ),
+        }
+        println!("{}", url);
+        while Instant::now() < deadline {
+            if let Ok(d) = qq_portal_post(QQ_ONBOARD_POLL, &json!({"task_id": task_id})) {
+                match d["status"].as_u64().unwrap_or(0) {
+                    2 => {
+                        let app_id = d["bot_appid"].as_str().unwrap_or("").to_string();
+                        let secret =
+                            qq_decrypt_secret(d["bot_encrypt_secret"].as_str().unwrap_or(""), &key)?;
+                        let openid = d["user_openid"].as_str().unwrap_or("");
+                        println!(
+                            "{}",
+                            tc(
+                                GREEN,
+                                &t(
+                                    &format!("扫码完成！AppID {}", app_id),
+                                    &format!("Scan complete! AppID {}", app_id)
+                                )
+                            )
+                        );
+                        if !openid.is_empty() {
+                            println!(
+                                "{}",
+                                t(
+                                    &format!("扫码的 OpenID: {}", openid),
+                                    &format!("Scanner OpenID: {}", openid)
+                                )
+                            );
+                        }
+                        return Ok((app_id, secret));
+                    }
+                    3 => {
+                        if refreshes >= 3 {
+                            return Err(t(
+                                "二维码连续过期 4 次，已放弃",
+                                "QR expired 4 times; giving up",
+                            ));
+                        }
+                        refreshes += 1;
+                        println!(
+                            "{}",
+                            tc(
+                                YELLOW,
+                                &t(
+                                    &format!("二维码过期，刷新中…（{}/3）", refreshes),
+                                    &format!("QR expired, refreshing… ({}/3)", refreshes)
+                                )
+                            )
+                        );
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            thread::sleep(Duration::from_secs(2));
+        }
+        if Instant::now() >= deadline {
+            return Err(t(
+                &format!("等待扫码超时（{} 秒）", secs),
+                &format!("timed out waiting for scan ({}s)", secs),
+            ));
+        }
+    }
+}
+
 #[cfg(unix)]
 fn prompt_line(label: &str) -> Result<String, String> {
     print!("{}", label);
@@ -4875,18 +5063,36 @@ fn qq_setup(cfg: &mut Config, bind: &str) -> Result<String, String> {
     let mut app_id = cfg.qq_app_id.clone();
     let mut secret = cfg.qq_app_secret.clone();
     if app_id.is_empty() || secret.is_empty() {
-        println!(
-            "{}",
-            tc(
-                CYAN,
-                &t(
-                    "先到 QQ 开放平台新建一个机器人（机器人自己的账号，头像带「机器人」标识，不用你的大号）：\n  1. 打开 https://q.qq.com/ → 创建机器人应用\n  2. 在「开发设置」里复制 AppID 与 AppSecret\n  3. 在「功能配置」开启私聊/群聊，并把要测试的 QQ 加进沙箱白名单",
-                    "Create a bot app on the QQ Open Platform first (a bot account with a robot badge, not your personal account):\n  1. open https://q.qq.com/ → create a bot app\n  2. copy AppID and AppSecret from the dev settings\n  3. enable C2C/group messages and add your QQ to the sandbox allowlist"
-                )
-            )
-        );
-        app_id = prompt_line(&t("AppID: ", "AppID: "))?;
-        secret = prompt_line(&t("AppSecret: ", "AppSecret: "))?;
+        match qq_qr_register(600) {
+            Ok((a, s)) => {
+                app_id = a;
+                secret = s;
+            }
+            Err(e) => {
+                println!(
+                    "{}",
+                    tc(
+                        YELLOW,
+                        &t(
+                            &format!("扫码创建没成功: {}。改用手动填（也可稍后重跑 si --qq）", e),
+                            &format!("Scan-to-create failed: {}. Falling back to manual entry (or rerun si --qq later)", e)
+                        )
+                    )
+                );
+                println!(
+                    "{}",
+                    tc(
+                        DIM,
+                        &t(
+                            "AppID / AppSecret 在 https://q.qq.com/ 的「开发设置」里；群里 @ 要靠「功能配置」的群聊权限",
+                            "AppID / AppSecret live under dev settings on https://q.qq.com/ ; group @ needs the group permission enabled"
+                        )
+                    )
+                );
+                app_id = prompt_line(&t("AppID: ", "AppID: "))?;
+                secret = prompt_line(&t("AppSecret: ", "AppSecret: "))?;
+            }
+        }
     }
     if app_id.is_empty() || secret.is_empty() {
         return Err(t(
@@ -5461,6 +5667,29 @@ mod tests {
         set_lang("en");
         assert!(empty_hint(Some("length"), 8192).contains("max_tokens=8192"));
         set_lang("zh");
+    }
+
+    #[test]
+    fn qq_bind_secret_roundtrip() {
+        use aes_gcm::aead::{Aead, KeyInit};
+        use base64::Engine;
+        let eng = base64::engine::general_purpose::STANDARD;
+        let key = qq_bind_key().unwrap();
+        let kb = eng.decode(&key).unwrap();
+        assert_eq!(kb.len(), 32);
+
+        // 服务端格式：base64(IV(12) ‖ ciphertext ‖ tag(16))
+        let iv = [7u8; 12];
+        let cipher = aes_gcm::Aes256Gcm::new_from_slice(&kb).unwrap();
+        let nonce = aes_gcm::Nonce::from(iv);
+        let mut blob = iv.to_vec();
+        blob.extend(cipher.encrypt(&nonce, b"secret-xyz".as_slice()).unwrap());
+        let enc = eng.encode(&blob);
+
+        assert_eq!(qq_decrypt_secret(&enc, &key).unwrap(), "secret-xyz");
+        // 换一把密钥就解不开
+        assert!(qq_decrypt_secret(&enc, &qq_bind_key().unwrap()).is_err());
+        assert!(qq_decrypt_secret("", &key).is_err());
     }
 
     #[test]
