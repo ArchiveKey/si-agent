@@ -23,6 +23,7 @@ Rust 实现，核心逻辑在 `src/main.rs`，编译产物是单个可执行文�
 - **自更新**：`si --update` 或 `/update` 检查 GitHub Release 新版本，自动对多个 GitHub 镜像测速并选最快下载替换自身
 - **多平台**：Linux / macOS / Windows 预编译，GitHub Actions 自动构建发布，`install.sh` / `install.ps1` 一键安装
 - **会话管理**：每段会话自动归档到 `~/.local/share/si/sessions/`，`/sessions` 打开全屏交互列表选择/切换/删除历史会话，`/new` 归档当前会话并开新会话
+- **内置 gateway（接入 QQ）**：`si --serve` 起一个 HTTP 服务，既提供 OpenAI 兼容 `/v1/chat/completions`，也提供 OneBot v11 `/onebot` 上报入口接 QQ（NapCat / Lagrange）；回复末尾自动附工具调用轨迹
 
 ## 安装
 
@@ -82,8 +83,29 @@ si --jobs              # 后台任务列表
 si --logs <id>         # 查看后台任务日志
 si --kill <id>         # 停止后台任务
 si --update            # 检查新版本并自动更新（镜像测速选最快）
+si --serve             # 启动内置 gateway（OpenAI 兼容 + OneBot v11，默认 127.0.0.1:8787）
+si --serve 0.0.0.0     # 监听所有网卡（局域网 / 公网可访问）
 si --version           # 显示版本
 ```
+
+### 内置 gateway 接入 QQ
+
+`si --serve` 起一个 HTTP 服务，同时提供两个入口：
+
+| 端点 | 用途 |
+|---|---|
+| `GET /health` | 健康检查，返回当前模型与版本 |
+| `GET /v1/models` | 转发到上游网关的模型列表 |
+| `POST /v1/chat/completions` | OpenAI 兼容，按 `user` 字段隔离会话；返回内容末尾附工具调用轨迹 |
+| `POST /onebot` | OneBot v11 事件上报入口，立即回 204，后台线程跑 agent 再回发 QQ |
+
+配置（`/settings` 或 `config.json`）：
+
+- `gateway_port`：监听端口，默认 `8787`
+- `onebot_api`：OneBot HTTP API 地址，如 `http://127.0.0.1:3000`（NapCat / Lagrange）；留空则只收不回
+- `onebot_token`：OneBot 的 access token（可选）
+
+QQ 端配置（以 NapCat 为例）：HTTP 服务端开启，`HTTP 上报` 地址填 `http://127.0.0.1:8787/onebot`；私聊与群聊都会自动回复，回复末尾带 `🔧 工具调用` 列表。
 
 ### REPL 内命令
 

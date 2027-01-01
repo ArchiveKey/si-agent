@@ -11,10 +11,11 @@ use rustyline::hint::Hinter;
 use rustyline::validate::Validator;
 use rustyline::{Helper, Context};
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::env;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
@@ -78,6 +79,9 @@ struct Config {
     max_tokens: i64,
     show_thinking: bool,
     lang: String,
+    gateway_port: u16,
+    onebot_api: String,
+    onebot_token: String,
 }
 
 impl Default for Config {
@@ -89,6 +93,9 @@ impl Default for Config {
             max_tokens: 8192,
             show_thinking: true,
             lang: "zh".into(),
+            gateway_port: 8787,
+            onebot_api: String::new(),
+            onebot_token: String::new(),
         }
     }
 }
@@ -114,6 +121,15 @@ fn load_cfg() -> Config {
             }
             if let Some(s) = v["lang"].as_str() {
                 cfg.lang = s.to_string();
+            }
+            if let Some(n) = v["gateway_port"].as_u64() {
+                cfg.gateway_port = n as u16;
+            }
+            if let Some(s) = v["onebot_api"].as_str() {
+                cfg.onebot_api = s.to_string();
+            }
+            if let Some(s) = v["onebot_token"].as_str() {
+                cfg.onebot_token = s.to_string();
             }
         }
     }
@@ -150,6 +166,9 @@ fn save_cfg(cfg: &Config) {
         "max_tokens": cfg.max_tokens,
         "show_thinking": cfg.show_thinking,
         "lang": cfg.lang,
+        "gateway_port": cfg.gateway_port,
+        "onebot_api": cfg.onebot_api,
+        "onebot_token": cfg.onebot_token,
     });
     if let Ok(s) = serde_json::to_string_pretty(&v) {
         let _ = fs::write(conf_file(), s);
@@ -770,6 +789,32 @@ fn headtail(s: &str, limit: usize) -> String {
 
 fn char_len(s: &str) -> usize {
     s.chars().count()
+}
+
+/// 工具结果的单行摘要（gateway / QQ 回复里展示工具调用轨迹用）
+fn summarize_result(name: &str, s: &str) -> String {
+    if name == "todo" {
+        let list = todos().lock().unwrap().clone();
+        let done = list.iter().filter(|(_, st)| st == "completed").count();
+        return format!("待办 {}/{}", done, list.len());
+    }
+    let mut lines = s.lines().map(|l| l.trim()).filter(|l| !l.is_empty());
+    let mut first = lines.next().unwrap_or("");
+    let mut exit_note = String::new();
+    // 首行通常是 "[exit N]"，跳过它取真正的输出
+    if let Some(rest) = first.strip_prefix("[exit ") {
+        exit_note = format!("exit {}", rest.split(']').next().unwrap_or(""));
+        first = lines.next().unwrap_or("");
+    }
+    let mut out: String = first.chars().take(60).collect();
+    if out.is_empty() {
+        out = exit_note;
+    }
+    let more = lines.count();
+    if more > 0 {
+        out.push_str(&format!(" (+{}行)", more));
+    }
+    out
 }
 
 fn message_tokens(v: &Value) -> f64 {
@@ -1762,6 +1807,9 @@ struct Ui {
     meter_start: Option<Instant>,
     meter_tokens: f64,
     last_bar_draw: Option<Instant>,
+    /// 服务器模式：不往终端打印，只把工具调用记进 trace
+    headless: bool,
+    trace: Vec<(String, String)>,
 }
 
 /// 粗略 token 估算：ASCII 4 字符 ≈ 1 token，非 ASCII（中文等）1 字符 ≈ 1 token。
@@ -1988,7 +2036,27 @@ impl Ui {
             meter_start: None,
             meter_tokens: 0.0,
             last_bar_draw: None,
+            headless: false,
+            trace: Vec::new(),
         }
+    }
+    /// 无终端模式（gateway / QQ 接入用）：不打印，只记录工具调用轨迹
+    fn headless(show_thinking: bool) -> Ui {
+        let mut ui = Ui::new(show_thinking);
+        ui.headless = true;
+        ui
+    }
+    fn trace_lines(&self) -> Vec<String> {
+        self.trace
+            .iter()
+            .map(|(call, res)| {
+                if res.is_empty() {
+                    call.clone()
+                } else {
+                    format!("{} → {}", call, res)
+                }
+            })
+            .collect()
     }
     fn stop_sp(&mut self) {
         if let Some(mut sp) = self.sp.take() {
@@ -1996,6 +2064,12 @@ impl Ui {
         }
     }
     fn collapse_think(&mut self) {
+        if self.headless {
+            self.think_buf.clear();
+            self.think_lines = 0;
+            self.think_started = false;
+            return;
+        }
         if !self.think_buf.is_empty() {
             let full = std::mem::take(&mut self.think_buf);
             let n = char_len(&full);
@@ -2059,16 +2133,22 @@ impl Ui {
         self.draw_bar(false);
     }
     fn round(&mut self) {
-        self.stop_sp();
-        self.collapse_think();
-        self.clear_bar();
         self.meter_start = Some(Instant::now());
         self.meter_tokens = 0.0;
         self.last_bar_draw = None;
+        if self.headless {
+            return;
+        }
+        self.stop_sp();
+        self.collapse_think();
+        self.clear_bar();
         let sp = Spinner::start(&t("思考中", "Thinking"));
         self.sp = Some(sp);
     }
     fn delta(&mut self, d: &str) {
+        if self.headless {
+            return;
+        }
         self.stop_sp();
         self.collapse_think();
         if !self.text_on {
@@ -2080,6 +2160,9 @@ impl Ui {
         self.measure(d);
     }
     fn think_delta(&mut self, d: &str) {
+        if self.headless {
+            return;
+        }
         self.think_buf.push_str(d);
         self.measure(d);
         if !self.show_thinking {
@@ -2112,9 +2195,6 @@ impl Ui {
         let _ = std::io::stdout().flush();
     }
     fn tool_call(&mut self, name: &str, raw: &str) {
-        self.stop_sp();
-        self.collapse_think();
-        self.clear_bar();
         let brief = if name == "todo" {
             t("更新待办清单", "Updating todo list")
         } else {
@@ -2132,6 +2212,13 @@ impl Ui {
             .chars()
             .take(140)
             .collect();
+        if self.headless {
+            self.trace.push((format!("⚙ {}  {}", name, brief), String::new()));
+            return;
+        }
+        self.stop_sp();
+        self.collapse_think();
+        self.clear_bar();
         println!(
             "{}{}{}",
             tc(DIM, "  ┌─ "),
@@ -2140,6 +2227,14 @@ impl Ui {
         );
     }
     fn tool_result(&mut self, name: &str, s: &str) {
+        if self.headless {
+            let summary = summarize_result(name, s);
+            match self.trace.last_mut() {
+                Some(last) if last.1.is_empty() => last.1 = summary,
+                _ => self.trace.push((format!("⚙ {}", name), summary)),
+            }
+            return;
+        }
         if name == "todo" {
             let list = todos().lock().unwrap().clone();
             if list.is_empty() {
@@ -3118,7 +3213,17 @@ fn pick_model(cfg: &mut Config) -> bool {
 }
 
 // ---------- 设置 ----------
-const SETTING_KEYS: &[&str] = &["lang", "show_thinking", "model", "max_tokens", "base_url", "api_key"];
+const SETTING_KEYS: &[&str] = &[
+    "lang",
+    "show_thinking",
+    "model",
+    "max_tokens",
+    "base_url",
+    "api_key",
+    "gateway_port",
+    "onebot_api",
+    "onebot_token",
+];
 
 fn setting_value(cfg: &Config, key: &str) -> String {
     match key {
@@ -3128,6 +3233,9 @@ fn setting_value(cfg: &Config, key: &str) -> String {
         "max_tokens" => cfg.max_tokens.to_string(),
         "base_url" => cfg.base_url.clone(),
         "api_key" => if cfg.api_key.is_empty() { "(none)".into() } else { "***".into() },
+        "gateway_port" => cfg.gateway_port.to_string(),
+        "onebot_api" => if cfg.onebot_api.is_empty() { "(none)".into() } else { cfg.onebot_api.clone() },
+        "onebot_token" => if cfg.onebot_token.is_empty() { "(none)".into() } else { "***".into() },
         _ => String::new(),
     }
 }
@@ -3165,6 +3273,29 @@ fn apply_setting(cfg: &mut Config, key: &str, val: &str) -> Result<String, Strin
             menu_init(cfg);
         }
         "api_key" => cfg.api_key = val.to_string(),
+        "gateway_port" => {
+            let n: u16 = val
+                .parse()
+                .map_err(|_| t("gateway_port 必须是 1-65535 的端口", "gateway_port must be a port 1-65535"))?;
+            if n == 0 {
+                return Err(t("gateway_port 必须是 1-65535 的端口", "gateway_port must be a port 1-65535"));
+            }
+            cfg.gateway_port = n;
+        }
+        "onebot_api" => {
+            cfg.onebot_api = if val == "-" || val.eq_ignore_ascii_case("none") {
+                String::new()
+            } else {
+                val.to_string()
+            };
+        }
+        "onebot_token" => {
+            cfg.onebot_token = if val == "-" || val.eq_ignore_ascii_case("none") {
+                String::new()
+            } else {
+                val.to_string()
+            };
+        }
         _ => {
             return Err(t(
                 &format!("未知设置项: {}（可选: {}）", key, SETTING_KEYS.join(", ")),
@@ -3231,6 +3362,29 @@ fn setting_choices(cfg: &Config, key: &str) -> Vec<(String, String)> {
         "api_key" => vec![
             (t("输入新值…", "Enter new key…"), "__edit__".into()),
             (t("清空 api_key", "Clear api_key"), String::new()),
+        ],
+        "gateway_port" => {
+            let mut v: Vec<(String, String)> = ["8787", "8080", "3000", "5000", "8000"]
+                .iter()
+                .map(|s| (s.to_string(), s.to_string()))
+                .collect();
+            if !v.iter().any(|(_, val)| *val == cur) {
+                v.push((cur.clone(), cur.clone()));
+            }
+            v.push((t("自定义…", "Custom…"), "__edit__".into()));
+            v
+        }
+        "onebot_api" => vec![
+            (
+                format!("http://127.0.0.1:3000 {}", t("(NapCat/Lagrange)", "(NapCat/Lagrange)")),
+                "http://127.0.0.1:3000".into(),
+            ),
+            (t("输入地址…", "Enter URL…"), "__edit__".into()),
+            (t("清空 onebot_api（不回发 QQ）", "Clear onebot_api (no QQ reply)"), String::new()),
+        ],
+        "onebot_token" => vec![
+            (t("输入 token…", "Enter token…"), "__edit__".into()),
+            (t("清空 token", "Clear token"), String::new()),
         ],
         _ => vec![(cur.clone(), cur.clone())],
     }
@@ -3422,7 +3576,7 @@ fn help_text() -> String {
   /help              本帮助
   /models [关键词]   列出 magpie 网关可用模型（可按关键词过滤）
   /model [id]        切换模型；不带参数打开带搜索的交互式选择列表（持久保存）
-  /settings [项 值]  查看/修改设置（lang、model、base_url、api_key、max_tokens、show_thinking）；不带参数打开交互式设置
+  /settings [项 值]  查看/修改设置（lang、model、base_url、api_key、max_tokens、show_thinking、gateway_port、onebot_api、onebot_token）；不带参数打开交互式设置
   /search <关键词>   直接用 bing.com 搜索（不走模型）
   /think [on|off]    查看上一轮思考过程 / 开关实时显示（显示完自动收起）
   /jobs              后台任务列表
@@ -3439,7 +3593,7 @@ fn help_text() -> String {
   /help              This help
   /models [keyword]  List models on the magpie gateway (optional filter)
   /model [id]        Switch model; no args opens interactive searchable picker (persisted)
-  /settings [k v]    Show/change settings (lang, model, base_url, api_key, max_tokens, show_thinking); no args opens interactive settings
+  /settings [k v]    Show/change settings (lang, model, base_url, api_key, max_tokens, show_thinking, gateway_port, onebot_api, onebot_token); no args opens interactive settings
   /search <query>    Search bing.com directly (no model)
   /think [on|off]    Show last thinking trace / toggle live thinking display
   /jobs              List background tasks
@@ -3978,6 +4132,314 @@ fn download_with_progress(url: &str) -> Option<Vec<u8>> {
     }
 }
 
+// ---------- 内置 gateway（OpenAI 兼容 + OneBot v11 接入 QQ） ----------
+fn gateway_sessions() -> &'static Mutex<HashMap<String, Vec<Value>>> {
+    static S: OnceLock<Mutex<HashMap<String, Vec<Value>>>> = OnceLock::new();
+    S.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// agent 的 todos / cwd / 中断标记是全局状态，串行化调用避免并发串台
+fn agent_lock() -> &'static Mutex<()> {
+    static L: OnceLock<Mutex<()>> = OnceLock::new();
+    L.get_or_init(|| Mutex::new(()))
+}
+
+fn trace_block(trace: &[String]) -> String {
+    if trace.is_empty() {
+        return String::new();
+    }
+    let mut s = t("\n\n🔧 工具调用：", "\n\n🔧 Tool calls:");
+    for l in trace {
+        s.push_str("\n  ");
+        s.push_str(l);
+    }
+    s
+}
+
+/// 跑一轮 agent：按 key 维护会话历史，返回（回复文本, 工具调用轨迹）
+fn gateway_turn(cfg: &Config, key: &str, text: &str) -> (String, Vec<String>) {
+    let _g = agent_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let mut msgs = gateway_sessions()
+        .lock()
+        .unwrap()
+        .get(key)
+        .cloned()
+        .unwrap_or_else(|| vec![system_msg()]);
+    msgs.push(json!({"role": "user", "content": text}));
+    let mut ui = Ui::headless(false);
+    let out = run_agent(&mut msgs, cfg, &mut ui);
+    let trace = ui.trace_lines();
+    let reply = out.unwrap_or_else(|| t("（本轮没有产出）", "(no output this turn)"));
+    if msgs.len() > 80 {
+        let sys = msgs.first().cloned().unwrap_or_else(system_msg);
+        let tail: Vec<Value> = msgs.iter().skip(msgs.len() - 60).cloned().collect();
+        msgs = std::iter::once(sys).chain(tail).collect();
+    }
+    gateway_sessions()
+        .lock()
+        .unwrap()
+        .insert(key.to_string(), msgs);
+    (reply, trace)
+}
+
+struct HttpReq {
+    method: String,
+    path: String,
+    body: Vec<u8>,
+}
+
+fn read_http(stream: &TcpStream) -> Option<HttpReq> {
+    let mut reader = BufReader::new(stream.try_clone().ok()?);
+    let mut line = String::new();
+    reader.read_line(&mut line).ok()?;
+    let mut it = line.split_whitespace();
+    let method = it.next()?.to_string();
+    let path = it.next()?.to_string();
+    let mut len = 0usize;
+    loop {
+        let mut h = String::new();
+        if reader.read_line(&mut h).ok()? == 0 {
+            break;
+        }
+        let h = h.trim_end();
+        if h.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = h.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("content-length") {
+                len = v.trim().parse().unwrap_or(0);
+            }
+        }
+    }
+    let mut body = vec![0u8; len];
+    if len > 0 {
+        reader.read_exact(&mut body).ok()?;
+    }
+    Some(HttpReq { method, path, body })
+}
+
+fn http_reply(stream: &mut TcpStream, code: u16, ctype: &str, body: &[u8]) {
+    let head = format!(
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        code,
+        match code {
+            200 => "OK",
+            204 => "No Content",
+            400 => "Bad Request",
+            _ => "Not Found",
+        },
+        ctype,
+        body.len()
+    );
+    let _ = stream.write_all(head.as_bytes());
+    let _ = stream.write_all(body);
+    let _ = stream.flush();
+}
+
+fn http_json(stream: &mut TcpStream, code: u16, v: &Value) {
+    http_reply(
+        stream,
+        code,
+        "application/json; charset=utf-8",
+        v.to_string().as_bytes(),
+    );
+}
+
+/// OneBot v11 消息段 → 纯文本
+fn onebot_text(m: &Value) -> String {
+    match m {
+        Value::String(s) => s.clone(),
+        Value::Array(a) => a
+            .iter()
+            .filter_map(|seg| {
+                if seg["type"].as_str() == Some("text") {
+                    seg["data"]["text"].as_str().map(|s| s.to_string())
+                } else {
+                    None
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(""),
+        _ => String::new(),
+    }
+}
+
+fn onebot_call(cfg: &Config, action: &str, body: &Value) -> Result<Value, String> {
+    if cfg.onebot_api.is_empty() {
+        return Err(t(
+            "onebot_api 未配置（/settings onebot_api http://127.0.0.1:3000）",
+            "onebot_api not set (/settings onebot_api http://127.0.0.1:3000)",
+        ));
+    }
+    let url = format!("{}/{}", cfg.onebot_api.trim_end_matches('/'), action);
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(5))
+        .timeout_read(Duration::from_secs(15))
+        .build();
+    let mut req = agent.post(&url).set("Content-Type", "application/json");
+    if !cfg.onebot_token.is_empty() {
+        req = req.set("Authorization", &format!("Bearer {}", cfg.onebot_token));
+    }
+    let resp = req.send_string(&body.to_string()).map_err(http_err)?;
+    resp.into_json().map_err(|e| e.to_string())
+}
+
+fn onebot_handle(cfg: &Config, ev: &Value) {
+    if ev["post_type"].as_str() != Some("message") {
+        return;
+    }
+    if let (Some(sid), Some(uid)) = (ev["self_id"].as_u64(), ev["user_id"].as_u64()) {
+        if sid == uid {
+            return;
+        }
+    }
+    let text = onebot_text(&ev["message"]);
+    let text = text.trim();
+    if text.is_empty() {
+        return;
+    }
+    let mt = ev["message_type"].as_str().unwrap_or("");
+    let (key, action, mut target) = match mt {
+        "private" => (
+            format!("qq-private-{}", ev["user_id"].as_u64().unwrap_or(0)),
+            "send_private_msg",
+            json!({"user_id": ev["user_id"]}),
+        ),
+        "group" => (
+            format!("qq-group-{}", ev["group_id"].as_u64().unwrap_or(0)),
+            "send_group_msg",
+            json!({"group_id": ev["group_id"]}),
+        ),
+        _ => return,
+    };
+    println!(
+        "{}",
+        tc(DIM, &t(&format!("  ← QQ {}: {}", mt, text), &format!("  ← QQ {}: {}", mt, text)))
+    );
+    let (reply, trace) = gateway_turn(cfg, &key, text);
+    println!(
+        "{}",
+        tc(CYAN, &format!("  → {}", trunc_out(&reply, 300)))
+    );
+    for l in &trace {
+        println!("{}", tc(MAG, &format!("    🔧 {}", l)));
+    }
+    target["message"] = json!(format!("{}{}", reply, trace_block(&trace)));
+    match onebot_call(cfg, action, &target) {
+        Ok(_) => {}
+        Err(e) => println!("{}", tc(RED, &t(&format!("  ✗ QQ 回复失败: {}", e), &format!("  ✗ QQ reply failed: {}", e)))),
+    }
+}
+
+fn gateway_route(cfg: &Config, req: &HttpReq) -> (u16, Value) {
+    let path = req.path.split('?').next().unwrap_or("");
+    match (req.method.as_str(), path) {
+        ("GET", "/health") | ("GET", "/") => (
+            200,
+            json!({"status": "ok", "model": cfg.model, "version": SI_VERSION}),
+        ),
+        ("GET", "/v1/models") => {
+            let models = list_models(cfg).unwrap_or_default();
+            (200, json!({"object": "list", "data": models}))
+        }
+        ("POST", "/v1/chat/completions") => {
+            let body: Value = match serde_json::from_slice(&req.body) {
+                Ok(v) => v,
+                Err(e) => return (400, json!({"error": {"message": e.to_string()}})),
+            };
+            let prompt = body["messages"]
+                .as_array()
+                .and_then(|a| a.iter().rev().find(|m| m["role"] == "user"))
+                .and_then(|m| m["content"].as_str())
+                .unwrap_or("")
+                .to_string();
+            if prompt.is_empty() {
+                return (400, json!({"error": {"message": "no user message"}}));
+            }
+            let key = format!("api-{}", body["user"].as_str().unwrap_or("default"));
+            let (reply, trace) = gateway_turn(cfg, &key, &prompt);
+            let content = format!("{}{}", reply, trace_block(&trace));
+            let created = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            (
+                200,
+                json!({
+                    "id": format!("chatcmpl-{}", created),
+                    "object": "chat.completion",
+                    "created": created,
+                    "model": cfg.model,
+                    "choices": [{
+                        "index": 0,
+                        "message": {"role": "assistant", "content": content},
+                        "finish_reason": "stop"
+                    }],
+                    "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+                }),
+            )
+        }
+        ("POST", "/onebot") => {
+            if let Ok(ev) = serde_json::from_slice::<Value>(&req.body) {
+                let cfg = cfg.clone();
+                // 先回 204，避免 OneBot 上报超时重投；agent 在后台线程跑
+                thread::spawn(move || onebot_handle(&cfg, &ev));
+            }
+            (204, Value::Null)
+        }
+        _ => (404, json!({"error": {"message": "not found"}})),
+    }
+}
+
+fn serve(cfg: &Config, bind: &str) -> Result<(), String> {
+    let addr = format!("{}:{}", bind, cfg.gateway_port);
+    let listener = TcpListener::bind(&addr).map_err(|e| format!("绑定 {} 失败: {}", addr, e))?;
+    println!(
+        "{}",
+        tc(
+            CYAN,
+            &t(
+                &format!(
+                    "si gateway 已启动 http://{}  ·  OpenAI /v1/chat/completions  ·  QQ /onebot",
+                    addr
+                ),
+                &format!(
+                    "si gateway listening on http://{}  ·  OpenAI /v1/chat/completions  ·  QQ /onebot",
+                    addr
+                )
+            )
+        )
+    );
+    if cfg.onebot_api.is_empty() {
+        println!(
+            "{}",
+            tc(
+                DIM,
+                &t(
+                    "提示: 未配置 onebot_api，QQ 消息不会回发。用 /settings onebot_api http://127.0.0.1:3000 设置（NapCat/Lagrange 的 HTTP API）",
+                    "hint: onebot_api not set, QQ replies are dropped. Set it with /settings onebot_api http://127.0.0.1:3000"
+                )
+            )
+        );
+    }
+    for stream in listener.incoming() {
+        let Ok(stream) = stream else { continue };
+        let cfg = cfg.clone();
+        thread::spawn(move || {
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+            let Some(req) = read_http(&stream) else { return };
+            let (code, body) = gateway_route(&cfg, &req);
+            let mut s = stream;
+            if code == 204 {
+                http_reply(&mut s, 204, "text/plain", b"");
+            } else {
+                http_json(&mut s, code, &body);
+            }
+        });
+    }
+    Ok(())
+}
+
 // ---------- REPL ----------
 fn repl(cfg: &mut Config, mut messages: Vec<Value>) {
     if user_turns(&messages) == 0 {
@@ -4084,8 +4546,8 @@ fn repl(cfg: &mut Config, mut messages: Vec<Value>) {
 // ---------- 入口 ----------
 fn usage() -> String {
     t(
-        "usage: si [-h] [-c] [-m MODEL] [--base-url BASE_URL] [--models] [--jobs]\n              [--logs ID] [--kill ID] [--update] [prompt]\n\nsi — 终端 agent（工具: bash + bing 搜索 + 文件读写，支持后台任务与自更新）",
-        "usage: si [-h] [-c] [-m MODEL] [--base-url BASE_URL] [--models] [--jobs]\n              [--logs ID] [--kill ID] [--update] [prompt]\n\nsi — terminal agent (tools: bash + bing search + file IO, background tasks, self-update)",
+        "usage: si [-h] [-c] [-m MODEL] [--base-url BASE_URL] [--models] [--jobs]\n              [--logs ID] [--kill ID] [--update] [--serve [BIND]] [prompt]\n\nsi — 终端 agent（工具: bash + bing 搜索 + 文件读写，支持后台任务与自更新）\n     --serve 启动内置 gateway：OpenAI 兼容 /v1/chat/completions + OneBot v11 /onebot（接 QQ）",
+        "usage: si [-h] [-c] [-m MODEL] [--base-url BASE_URL] [--models] [--jobs]\n              [--logs ID] [--kill ID] [--update] [--serve [BIND]] [prompt]\n\nsi — terminal agent (tools: bash + bing search + file IO, background tasks, self-update)\n     --serve starts the built-in gateway: OpenAI-compatible /v1/chat/completions + OneBot v11 /onebot (QQ)",
     )
 }
 
@@ -4100,6 +4562,8 @@ fn main() {
     let mut models_flag = false;
     let mut jobs_flag = false;
     let mut update_flag = false;
+    let mut serve_flag = false;
+    let mut serve_bind = "127.0.0.1".to_string();
     let mut logs: Option<String> = None;
     let mut kill: Option<String> = None;
     let mut i = 0;
@@ -4134,6 +4598,16 @@ fn main() {
             "--models" => models_flag = true,
             "--jobs" => jobs_flag = true,
             "--update" => update_flag = true,
+            "--serve" => {
+                serve_flag = true;
+                // 可选 bind 地址：si --serve 0.0.0.0
+                if let Some(next) = args.get(i + 1) {
+                    if !next.starts_with('-') && next.parse::<u16>().is_err() {
+                        serve_bind = next.clone();
+                        i += 1;
+                    }
+                }
+            }
             "--logs" => {
                 i += 1;
                 if i >= args.len() {
@@ -4186,6 +4660,13 @@ fn main() {
                 println!("{}", tc(RED, &e));
                 std::process::exit(1);
             }
+        }
+        return;
+    }
+    if serve_flag {
+        if let Err(e) = serve(&cfg, &serve_bind) {
+            eprintln!("{}", tc(RED, &e));
+            std::process::exit(1);
         }
         return;
     }
@@ -4359,6 +4840,34 @@ mod tests {
         set_lang("en");
         assert!(empty_hint(Some("length"), 8192).contains("max_tokens=8192"));
         set_lang("zh");
+    }
+
+    #[test]
+    fn gateway_helpers_parse_and_summarize() {
+        let m = json!([
+            {"type": "text", "data": {"text": "你好"}},
+            {"type": "image", "data": {"file": "a.jpg"}},
+            {"type": "text", "data": {"text": " 世界"}}
+        ]);
+        assert_eq!(onebot_text(&m), "你好 世界");
+        assert_eq!(onebot_text(&json!("plain")), "plain");
+        assert_eq!(onebot_text(&json!(null)), "");
+
+        // 摘要跳过 [exit N] 行
+        assert_eq!(summarize_result("bash", "[exit 0]\n2.3G"), "2.3G");
+        assert_eq!(summarize_result("bash", "[exit 0]"), "exit 0");
+        assert_eq!(summarize_result("bash", "[exit 0]\na\nb\nc"), "a (+2行)");
+        assert_eq!(summarize_result("bash", "plain out"), "plain out");
+
+        *todos().lock().unwrap() = vec![
+            ("x".into(), "completed".into()),
+            ("y".into(), "pending".into()),
+        ];
+        assert_eq!(summarize_result("todo", ""), "待办 1/2");
+        todos().lock().unwrap().clear();
+
+        assert!(trace_block(&[]).is_empty());
+        assert!(trace_block(&["⚙ bash  ls".to_string()]).contains("ls"));
     }
 
     #[test]
