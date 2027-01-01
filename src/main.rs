@@ -1701,7 +1701,8 @@ fn dispatch(name: &str, args: &Value) -> Result<String, ToolErr> {
     }
 }
 
-const SYSTEM_PROMPT: &str = "你是 si，直接运行在用户终端里的 CLI agent（Linux/macOS），在用户真实 shell 中执行（无沙箱，改动作用于本机）。
+// 系统提示词随界面语言切换：zh / en
+const SYSTEM_PROMPT_ZH: &str = "你是 si，直接运行在用户终端里的 CLI agent（Linux/macOS），在用户真实 shell 中执行（无沙箱，改动作用于本机）。
 
 工具：
 - bash：执行 shell 命令（管道、脚本、curl 等）。工作目录跨命令保持；默认 120s 超时，编译/下载/训练等耗时任务用 run_in_background=true，再读日志跟进。
@@ -1709,10 +1710,28 @@ const SYSTEM_PROMPT: &str = "你是 si，直接运行在用户终端里的 CLI a
 - bing_search：查实时信息或不确定的事实时使用。
 - todo：多步骤任务先列完整清单（items: content + status: pending/in_progress/completed），每推进/完成一步就更新，结束时全部 completed；简单一问一答不用调用。
 
-规则：工具结果优先于记忆，拿不准就先搜索；破坏性操作（大范围 rm -rf、格式化磁盘、覆盖重要文件）先向用户确认；用用户所用的语言回答（默认中文），简洁直接、先给结论。";
+规则：工具结果优先于记忆，拿不准就先搜索；破坏性操作（大范围 rm -rf、格式化磁盘、覆盖重要文件）先向用户确认；用中文回答，简洁直接、先给结论。";
+
+const SYSTEM_PROMPT_EN: &str = "You are si, a CLI agent running directly in the user's terminal (Linux/macOS) inside their real shell (no sandbox; changes affect this machine).
+
+Tools:
+- bash: run shell commands (pipes, scripts, curl...). Working directory persists across commands; default 120s timeout, long jobs (builds/downloads/training) must use run_in_background=true and then read the log to follow progress.
+- read_file / write_file / edit_file: read, write and edit files (write auto-backups to .si-bak; edit needs a unique old_string). Always read_file first, prefer these tools over cat/echo/sed.
+- bing_search: use for real-time information or facts you are unsure about.
+- todo: for multi-step tasks list the full checklist first (items: content + status: pending/in_progress/completed), update it after each step, finish with all completed; skip it for simple Q&A.
+
+Rules: tool results outrank memory, search when unsure; confirm destructive operations (broad rm -rf, disk formatting, overwriting important files) with the user first; answer in English, concise and conclusion-first.";
+
+fn system_prompt() -> &'static str {
+    if LANG_EN.load(Ordering::Relaxed) {
+        SYSTEM_PROMPT_EN
+    } else {
+        SYSTEM_PROMPT_ZH
+    }
+}
 
 fn system_msg() -> Value {
-    json!({"role": "system", "content": SYSTEM_PROMPT})
+    json!({"role": "system", "content": system_prompt()})
 }
 
 // ---------- 界面渲染器（回调） ----------
@@ -2230,6 +2249,12 @@ fn run_agent_inner(messages: &mut Vec<Value>, cfg: &Config, ui: &mut Ui) -> Opti
 
 fn do_turn(cfg: &Config, messages: &mut Vec<Value>) -> Option<String> {
     clear_interrupt();
+    // 语言切掉后同步刷新系统提示词（保持 messages[0] 与当前 lang 一致）
+    if let Some(first) = messages.first_mut() {
+        if first["role"] == "system" {
+            first["content"] = json!(system_prompt());
+        }
+    }
     menu_init(cfg);
     update_ctx_usage(messages);
     let mut ui = Ui::new(cfg.show_thinking);
@@ -3609,11 +3634,88 @@ fn pick_asset(v: &Value) -> Option<(String, String)> {
     Some((tag, pick["browser_download_url"].as_str()?.to_string()))
 }
 
+fn fmt_bytes(n: u64) -> String {
+    let f = n as f64;
+    if f >= 1024.0 * 1024.0 * 1024.0 {
+        format!("{:.2} GB", f / (1024.0 * 1024.0 * 1024.0))
+    } else if f >= 1024.0 * 1024.0 {
+        format!("{:.2} MB", f / (1024.0 * 1024.0))
+    } else if f >= 1024.0 {
+        format!("{:.1} KB", f / 1024.0)
+    } else {
+        format!("{} B", n)
+    }
+}
+
+/// 平台对应的可执行文件魔数：ELF / Mach-O / PE
+fn looks_like_executable(bytes: &[u8]) -> bool {
+    if bytes.len() < 1024 {
+        return false;
+    }
+    if cfg!(windows) {
+        &bytes[..2] == b"MZ"
+    } else {
+        let m = &bytes[..4];
+        m == b"\x7fELF"
+            || m == b"\xcf\xfa\xed\xfe"
+            || m == b"\xfe\xed\xfa\xcf"
+            || m == b"\xca\xfe\xba\xbe"
+    }
+}
+
+/// 单行刷新下载进度：百分比 + 进度条 + 已下载/总量 + 速度 + 剩余时间
+fn draw_download_progress(done: u64, total: u64, secs: f64) {
+    if !is_tty(FD_STDOUT) {
+        return;
+    }
+    let speed = if secs > 0.0 { done as f64 / secs } else { 0.0 };
+    let line = if total > 0 {
+        let frac = (done as f64 / total as f64).clamp(0.0, 1.0);
+        let filled = (frac * 20.0).round() as usize;
+        let bar = format!("{}{}", "█".repeat(filled), "░".repeat(20 - filled));
+        let eta = if speed > 0.0 {
+            let left = total.saturating_sub(done) as f64 / speed;
+            format!(" · {} {:.0}s", t("剩余", "left"), left)
+        } else {
+            String::new()
+        };
+        format!(
+            "  ⬇ {:.1}% {} {}/{} · {}/s{}",
+            frac * 100.0,
+            bar,
+            fmt_bytes(done),
+            fmt_bytes(total),
+            fmt_bytes(speed as u64),
+            eta
+        )
+    } else {
+        format!(
+            "  ⬇ {} · {}/s",
+            fmt_bytes(done),
+            fmt_bytes(speed as u64)
+        )
+    };
+    let (cols, _) = term_size();
+    print!("\r\x1b[2K{}", tc(DIM, &fit_plain(&line, cols)));
+    let _ = std::io::stdout().flush();
+}
+
 fn update_self() -> Result<String, String> {
     let api = format!("https://api.github.com/repos/{}/releases/latest", GITHUB_REPO);
+    println!(
+        "{}",
+        tc(
+            CYAN,
+            &t(
+                &format!("① 检查最新版本（{} 个镜像测速）", gh_mirrors().len()),
+                &format!("1/4 Checking latest release ({} mirrors)", gh_mirrors().len())
+            )
+        )
+    );
     // 逐个镜像拉取 release 元数据并测速，选最快可达的
     let mut best: Option<(String, String, String, f64)> = None;
-    for (_, prefix) in gh_mirrors() {
+    let mirrors = gh_mirrors();
+    for (i, (_, prefix)) in mirrors.iter().enumerate() {
         let url = with_mirror(prefix, &api);
         let label = if prefix.is_empty() {
             t("直连", "direct")
@@ -3623,7 +3725,16 @@ fn update_self() -> Result<String, String> {
         let (secs, body) = match probe_url(&url, Duration::from_secs(6)) {
             Some(x) => x,
             None => {
-                println!("{}", tc(DIM, &t(&format!("  镜像 {} 不可用", label), &format!("  mirror {} unreachable", label))));
+                println!(
+                    "{}",
+                    tc(
+                        DIM,
+                        &t(
+                            &format!("  [{}/{}] {} 不可用", i + 1, mirrors.len(), label),
+                            &format!("  [{}/{}] {} unreachable", i + 1, mirrors.len(), label)
+                        )
+                    )
+                );
                 continue;
             }
         };
@@ -3637,7 +3748,13 @@ fn update_self() -> Result<String, String> {
         };
         println!(
             "{}",
-            tc(DIM, &t(&format!("  镜像 {} 测速 {:.2}s", label, secs), &format!("  mirror {} {:.2}s", label, secs)))
+            tc(
+                DIM,
+                &t(
+                    &format!("  [{}/{}] {} 测速 {:.2}s · {}", i + 1, mirrors.len(), label, secs, tag),
+                    &format!("  [{}/{}] {} {:.2}s · {}", i + 1, mirrors.len(), label, secs, tag)
+                )
+            )
         );
         if best.as_ref().map(|b| secs < b.3).unwrap_or(true) {
             best = Some((prefix.to_string(), tag, asset, secs));
@@ -3649,17 +3766,62 @@ fn update_self() -> Result<String, String> {
     if tag.trim_start_matches('v') == SI_VERSION {
         return Ok(t(&format!("已是最新版本 v{}", SI_VERSION), &format!("Already up to date (v{})", SI_VERSION)));
     }
+    let asset_name = asset_url
+        .rsplit('/')
+        .next()
+        .unwrap_or("")
+        .to_string();
+    let via = if prefix.is_empty() {
+        t("直连", "direct")
+    } else {
+        prefix.clone()
+    };
     println!(
         "{}",
-        tc(CYAN, &t(&format!("发现新版本 {} → 正在通过最快镜像下载…", tag), &format!("New version {} → downloading via fastest mirror…", tag)))
+        tc(
+            CYAN,
+            &t(
+                &format!("② 下载 {} → {}（{}）", SI_VERSION, tag, asset_name),
+                &format!("2/4 Downloading {} → {} ({})", SI_VERSION, tag, asset_name)
+            )
+        )
     );
-    let bytes = fetch_url(&with_mirror(&prefix, &asset_url)).ok_or_else(|| t("下载失败", "Download failed"))?;
-    if bytes.len() < 1024 || &bytes[..4] != b"\x7fELF" {
-        return Err(t("下载内容不是可执行文件，已放弃", "Downloaded content is not an executable, aborted"));
+    println!(
+        "{}",
+        tc(DIM, &t(&format!("  镜像 {}", via), &format!("  mirror {}", via)))
+    );
+    let bytes = download_with_progress(&with_mirror(&prefix, &asset_url))
+        .ok_or_else(|| t(&format!("下载失败: {}", with_mirror(&prefix, &asset_url)), &format!("Download failed: {}", with_mirror(&prefix, &asset_url))))?;
+    println!(
+        "{}",
+        tc(
+            DIM,
+            &t(
+                &format!("  下载完成 {}，校验文件类型…", fmt_bytes(bytes.len() as u64)),
+                &format!("  Downloaded {}, verifying file type…", fmt_bytes(bytes.len() as u64))
+            )
+        )
+    );
+    if !looks_like_executable(&bytes) {
+        return Err(t(
+            "下载内容不是当前平台的可执行文件，已放弃（请确认 Release 资产齐全）",
+            "Downloaded content is not an executable for this platform, aborted (check release assets)",
+        ));
     }
+    println!(
+        "{}",
+        tc(
+            CYAN,
+            &t("③ 替换可执行文件", "3/4 Replacing executable")
+        )
+    );
     let exe = env::current_exe()
         .map(|p| fs::canonicalize(&p).unwrap_or_else(|_| p))
         .map_err(|e| t(&format!("无法定位当前可执行文件: {}", e), &format!("Cannot locate current executable: {}", e)))?;
+    println!(
+        "{}",
+        tc(DIM, &t(&format!("  路径 {}", exe.display()), &format!("  path {}", exe.display())))
+    );
     #[cfg(unix)]
     {
         let tmp = exe.with_extension("si-new");
@@ -3681,7 +3843,18 @@ fn update_self() -> Result<String, String> {
             return Err(t(&format!("写入失败: {}", e), &format!("Write failed: {}", e)));
         }
     }
-    Ok(t(&format!("已更新到 {}，重启 si 生效", tag), &format!("Updated to {}, restart si to take effect", tag)))
+    Ok(t(
+        &format!(
+            "④ 完成：v{} → {}，重启 si 生效",
+            SI_VERSION,
+            tag.trim_start_matches('v')
+        ),
+        &format!(
+            "4/4 Done: v{} → {} - restart si to take effect",
+            SI_VERSION,
+            tag.trim_start_matches('v')
+        ),
+    ))
 }
 
 /// 请求 URL 并测量总耗时，成功返回 (秒, 字节)
@@ -3697,14 +3870,37 @@ fn probe_url(url: &str, timeout: Duration) -> Option<(f64, Vec<u8>)> {
     Some((t0.elapsed().as_secs_f64(), buf))
 }
 
-fn fetch_url(url: &str) -> Option<Vec<u8>> {
+/// 下载并逐块刷新进度（Content-Length 可用时显示百分比/速度/剩余时间）
+fn download_with_progress(url: &str) -> Option<Vec<u8>> {
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(10))
         .timeout_read(Duration::from_secs(120))
         .build();
     let resp = agent.get(url).set("User-Agent", "si-agent/1.0").call().ok()?;
-    let mut buf = Vec::new();
-    resp.into_reader().read_to_end(&mut buf).ok()?;
+    let total = resp
+        .header("Content-Length")
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0);
+    let mut reader = resp.into_reader();
+    let mut buf: Vec<u8> = Vec::with_capacity(total as usize);
+    let mut chunk = [0u8; 32768];
+    let t0 = Instant::now();
+    let mut last = Instant::now();
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Err(_) => return None,
+        }
+        if last.elapsed() >= Duration::from_millis(120) {
+            draw_download_progress(buf.len() as u64, total, t0.elapsed().as_secs_f64());
+            last = Instant::now();
+        }
+    }
+    if is_tty(FD_STDOUT) && !buf.is_empty() {
+        draw_download_progress(buf.len() as u64, total, t0.elapsed().as_secs_f64());
+        println!();
+    }
     if buf.is_empty() {
         None
     } else {
@@ -4082,6 +4278,37 @@ mod tests {
         assert_eq!(url, "https://gh/x/si-linux-x86_64");
         assert_eq!(with_mirror("https://gh-proxy.com/", &url), "https://gh-proxy.com/https://gh/x/si-linux-x86_64");
         assert_eq!(with_mirror("", &url), url);
+    }
+
+    #[test]
+    fn update_helpers_validate_and_format() {
+        assert_eq!(fmt_bytes(512), "512 B");
+        assert_eq!(fmt_bytes(2048), "2.0 KB");
+        assert_eq!(fmt_bytes(3 * 1024 * 1024), "3.00 MB");
+        let mut elf = vec![0u8; 4096];
+        elf[..4].copy_from_slice(b"\x7fELF");
+        let mut mz = vec![0u8; 4096];
+        mz[..2].copy_from_slice(b"MZ");
+        if cfg!(windows) {
+            assert!(looks_like_executable(&mz));
+            assert!(!looks_like_executable(&elf));
+        } else {
+            assert!(looks_like_executable(&elf));
+            assert!(!looks_like_executable(&mz));
+        }
+        assert!(!looks_like_executable(b"\x7fELF"));
+        assert!(!looks_like_executable(&[]));
+    }
+
+    #[test]
+    fn system_prompt_follows_lang() {
+        set_lang("zh");
+        assert!(system_prompt().contains("用中文回答"));
+        assert!(system_msg()["content"].as_str().unwrap().contains("用中文回答"));
+        set_lang("en");
+        assert!(system_prompt().contains("answer in English"));
+        assert!(!system_msg()["content"].as_str().unwrap().contains("用中文回答"));
+        set_lang("zh");
     }
 
     #[test]
